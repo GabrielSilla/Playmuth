@@ -162,6 +162,23 @@ __attribute__((used,ms_abi)) static void unwindWithContext(void* frame,void* tar
     hostGateNamed("RtlUnwindEx");
     hostUnwindEx(frame,target,record,value,(void*)entry[5],(void*)entry[6],context);
 }
+// RtlUnwind (vcruntime140, title 1.55): RtlUnwindEx with no context buffer
+// and no history table; it has only four arguments.
+__attribute__((used,ms_abi)) static void unwindPlainWithContext(void* frame,void* target,void* record,void* value,void* context) {
+    hostGateNamed("RtlUnwind");
+    hostUnwindEx(frame,target,record,value,0,0,context);
+}
+__attribute__((naked)) static void unwindPlain(void) {
+    __asm__ volatile(
+        CAPTURE_CONTEXT
+        "movq %rsp,%rax\n"
+        "subq $0x30,%rsp\n"
+        "movq %rax,0x20(%rsp)\n"
+        "call unwindPlainWithContext\n"
+        "addq $0x30,%rsp\n"
+        "addq $0x4d8,%rsp\n"
+        "ret\n");
+}
 __attribute__((naked)) static void raiseException(void) {
     __asm__ volatile(
         CAPTURE_CONTEXT
@@ -235,11 +252,27 @@ const GuestExport guestExports[]={
     {"KERNEL32","RaiseException",(const void*)&raiseException},
     {"KERNEL32","RtlUnwindEx",(const void*)&unwindEx},
     {"ntdll","RtlUnwindEx",(const void*)&unwindEx},
+    {"KERNEL32","RtlUnwind",(const void*)&unwindPlain},
+    {"ntdll","RtlUnwind",(const void*)&unwindPlain},
     // ntdll's names for the same functions (xg_x.dll imports them from there).
     {"ntdll","RtlCaptureContext",(const void*)&captureContext},
     {"ntdll","RtlLookupFunctionEntry",(const void*)&ms_RtlLookupFunctionEntry},
     {"ntdll","RtlVirtualUnwind",(const void*)&ms_RtlVirtualUnwind},
     {"ole32","CoCreateFreeThreadedMarshaler",(const void*)&ms_CoCreateFreeThreadedMarshaler},
+    // combase holds these on Windows 8 and later (Forza Horizon 3 imports them from there).
+    {"combase","CoCreateFreeThreadedMarshaler",(const void*)&ms_CoCreateFreeThreadedMarshaler},
+    {"combase","CoTaskMemAlloc",(const void*)&ms_CoTaskMemAlloc},
+    {"combase","CoTaskMemFree",(const void*)&ms_CoTaskMemFree},
+    {"combase","CoInitializeEx",(const void*)&ms_CoInitializeEx},
+    {"combase","CoUninitialize",(const void*)&ms_CoUninitialize},
+    {"combase","CoCreateInstance",(const void*)&ms_CoCreateInstance},
+    {"combase","CoCreateGuid",(const void*)&ms_CoCreateGuid},
+    {"combase","CreateStreamOnHGlobal",(const void*)&ms_CreateStreamOnHGlobal},
+    {"combase","CoIncrementMTAUsage",(const void*)&ms_CoIncrementMTAUsage},
+    {"combase","CoDecrementMTAUsage",(const void*)&ms_CoDecrementMTAUsage},
+    {"combase","WindowsCreateStringReference",(const void*)&ms_WindowsCreateStringReference},
+    {"combase","RoGetActivationFactory",(const void*)&ms_RoGetActivationFactory},
+    {"combase","StringFromGUID2",(const void*)&ms_StringFromGUID2},
     {"vccorlib110","?GetActivationFactoryByPCWSTR@@YAJPEAXAEAVGuid@Platform@@PEAPEAX@Z",(const void*)&ms_vccorlibGetActivationFactory},
     {0,0,0}
 };

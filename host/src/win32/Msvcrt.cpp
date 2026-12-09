@@ -22,6 +22,7 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -723,4 +724,656 @@ extern "C" int64_t win__mktime64(void* windowsTm) {
     std::time_t result=timegm(&t);
     toWindowsTm(t,windowsTm);
     return int64_t(result);
+}
+
+// ---- The Visual C++ 2015+ runtime and the game's ucrtbase (title 1.55) -------
+// vcruntime140, msvcp140 and concrt140 (the engine's data\bin) import these
+// from the api-ms-win-crt-* sets, and Forza Horizon 3 from ucrtbase.dll.
+// The "C" locale only. Where the UCRT would call the invalid-parameter
+// handler, the secure (_s) functions return the error code to the caller.
+namespace {
+constexpr int32_t Einval=22,Erange=34,Struncate=80;
+constexpr uint64_t Truncate=~0ull;   // _TRUNCATE
+void* newHandler=nullptr;
+void* invalidParameterHandler=nullptr;
+int32_t commitMode=0;
+std::recursive_mutex localeLock;
+// The UCRT's printf option: a wide printf's %s and %c take wide strings
+// (Visual C++'s default, _CRT_INTERNAL_PRINTF_LEGACY_WIDE_SPECIFIERS).
+constexpr uint64_t LegacyWideSpecifiers=4;
+// A wide format as format() reads it: %s and %c become %ls/%lc where they
+// take wide strings and %hs/%hc where narrow; %S/%C are the other width.
+std::string narrowFormat(const uint16_t* text,uint64_t options) {
+    std::string in=utf8(text,length(text)),out;
+    bool wideDefault=(options&LegacyWideSpecifiers)!=0;
+    for(size_t n=0;n<in.size();++n) {
+        out+=in[n];
+        if(in[n]!='%')continue;
+        size_t m=n+1;
+        if(m<in.size()&&in[m]=='%'){out+='%';n=m;continue;}
+        bool sized=false;
+        while(m<in.size()&&std::strchr("-+ #0'.*0123456789",in[m]))out+=in[m++];
+        while(m<in.size()&&std::strchr("hlwLIjzt",in[m])){sized=true;out+=in[m++];}
+        if(m<in.size()&&!sized) {
+            char c=in[m];
+            if(c=='s'||c=='c')out+=wideDefault?"l":"h";
+            else if(c=='S'||c=='C'){out+=wideDefault?"h":"l";in[m]=char(c+32);}
+        }
+        n=m-1;
+    }
+    return out;
+}
+std::u16string wideOutput(const uint16_t* text,uint64_t options,const void* arguments) {
+    return utf16(format(narrowFormat(text,options).c_str(),static_cast<const uint64_t*>(arguments)));
+}
+// The first n characters of text into buffer, terminated.
+template<typename Char> void putText(Char* buffer,const Char* text,size_t n) {
+    std::memcpy(buffer,text,n*sizeof(Char));buffer[n]=0;
+}
+// _vsnprintf_s and _vsnwprintf_s: at most maxCount characters; with
+// _TRUNCATE as much as fits. -1 when cut, and an empty buffer when the
+// characters asked for do not fit.
+template<typename Char> int32_t boundedOutput(Char* buffer,uint64_t count,uint64_t maxCount,const Char* out,size_t size) {
+    size_t want=std::min<uint64_t>(size,maxCount);
+    if(want>=count) {
+        if(maxCount!=Truncate){buffer[0]=0;return -1;}
+        putText(buffer,out,size_t(count-1));return -1;
+    }
+    putText(buffer,out,want);
+    return want<size?-1:int32_t(size);
+}
+uint16_t lowerWide(uint16_t c){return c>='A'&&c<='Z'?uint16_t(c+32):c;}
+int32_t lowerByte(int32_t c){return c>='A'&&c<='Z'?c+32:c;}
+// The "C" locale's character table, as __pctype_func gives it (entry -1 is EOF).
+struct CtypeTable {
+    uint16_t entries[257]{};
+    CtypeTable() {
+        for(int c=0;c<0x80;++c) {
+            uint16_t bits=0;
+            if(std::isupper(c))bits|=0x101;
+            if(std::islower(c))bits|=0x102;
+            if(std::isdigit(c))bits|=0x4;
+            if(std::isspace(c))bits|=0x8;
+            if(std::ispunct(c))bits|=0x10;
+            if(std::iscntrl(c))bits|=0x20;
+            if(c==' '||c=='\t')bits|=0x40;
+            if(std::isxdigit(c))bits|=0x80;
+            entries[c+1]=bits;
+        }
+    }
+};
+const CtypeTable ctypeTable;
+uint16_t ctypeBits(int32_t c){return c>=-1&&c<256?ctypeTable.entries[c+1]:0;}
+// FP_INFINITE 1, FP_NAN 2, FP_NORMAL -1, FP_SUBNORMAL -2, FP_ZERO 0: Windows' values.
+template<typename Real> int16_t fpClass(Real x) {
+    switch(std::fpclassify(x)) {
+        case FP_INFINITE:return 1;
+        case FP_NAN:return 2;
+        case FP_NORMAL:return -1;
+        case FP_SUBNORMAL:return -2;
+        default:return 0;
+    }
+}
+// An integer as text in a radix (the _itoa family).
+template<typename Char> int32_t integerText(uint64_t magnitude,bool negative,Char* text,uint64_t size,int32_t radix) {
+    if(!text||!size)return Einval;
+    text[0]=0;
+    if(radix<2||radix>36)return Einval;
+    char digits[72];size_t n=0;
+    do{auto d=magnitude%uint64_t(radix);digits[n++]=char(d<10?'0'+d:'a'+d-10);magnitude/=uint64_t(radix);}while(magnitude);
+    if(negative)digits[n++]='-';
+    if(n+1>size)return Erange;
+    for(size_t k=0;k<n;++k)text[k]=Char(digits[n-1-k]);
+    text[n]=0;
+    return 0;
+}
+template<typename Char> size_t textLength(const Char* text,uint64_t limit) {
+    size_t n=0;while(n<limit&&text[n])++n;return n;
+}
+// strcpy_s, strcat_s and strncpy_s (count Truncate cuts at the buffer).
+template<typename Char> int32_t copySecure(Char* to,uint64_t size,const Char* from,uint64_t count,bool append) {
+    if(!to||!size)return Einval;
+    if(!from){to[0]=0;return Einval;}
+    size_t start=append?textLength(to,size):0;
+    if(start==size){to[0]=0;return Einval;}
+    size_t n=textLength(from,count);
+    if(start+n+1>size) {
+        if(count==Truncate){putText(to+start,from,size_t(size-start-1));return Struncate;}
+        to[0]=0;return Erange;
+    }
+    putText(to+start,from,n);
+    return 0;
+}
+constexpr uint64_t Unlimited=Truncate-1;
+// wcsto* through the narrow conversions; the end moves by as many
+// characters (the characters that make a number are ASCII).
+template<typename Value,typename Convert> Value wideNumber(const uint16_t* text,uint16_t** end,Convert convert) {
+    if(!text){if(end)*end=nullptr;return Value(0);}
+    std::string ascii;
+    for(size_t n=0;text[n]&&text[n]<0x80;++n)ascii+=char(text[n]);
+    char* stop=nullptr;Value value=convert(ascii.c_str(),&stop);
+    if(end)*end=const_cast<uint16_t*>(text)+(stop-ascii.c_str());
+    return value;
+}
+// _get_stream_buffer_pointers: msvcp140's filebuf reads a FILE's buffer
+// through these. The host's FILE is opaque, so the buffer is always empty
+// and every character goes through fgetc and fputc.
+struct StreamBuffer {char* base=nullptr;char* pointer=nullptr;int32_t count=0;};
+std::mutex streamBuffersLock;
+std::unordered_map<void*,std::unique_ptr<StreamBuffer>> streamBuffers;
+// The "C" locale's time names.
+const char* const dayAbbr[7]={"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
+const char* const dayName[7]={"Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"};
+const char* const monthAbbr[12]={"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+const char* const monthName[12]={"January","February","March","April","May","June","July","August","September","October","November","December"};
+// _Getdays' form: ":Sun:Sunday:Mon:Monday...".
+std::string joined(const char* const* abbr,const char* const* full,int count) {
+    std::string text;
+    for(int n=0;n<count;++n){text+=':';text+=abbr[n];text+=':';text+=full[n];}
+    return text;
+}
+// A malloc'd copy (msvcp140 frees it with free).
+template<typename Char> Char* heapText(const std::string& text) {
+    auto block=static_cast<Char*>(azimuth::heapAlloc((text.size()+1)*sizeof(Char),16,false));
+    if(!block)return nullptr;
+    for(size_t n=0;n<=text.size();++n)block[n]=Char(uint8_t(text.c_str()[n]));
+    return block;
+}
+// struct __crt_lc_time_data: 43 narrow strings, the calendar type and a
+// reference count, the same 43 strings wide and the locale name. One block
+// with the strings after the fields, which msvcp140 frees with free.
+void* timeNames() {
+    std::vector<std::string> strings;
+    for(auto s:dayAbbr)strings.push_back(s);
+    for(auto s:dayName)strings.push_back(s);
+    for(auto s:monthAbbr)strings.push_back(s);
+    for(auto s:monthName)strings.push_back(s);
+    for(auto s:{"AM","PM","MM/dd/yy","dddd, MMMM dd, yyyy","HH:mm:ss"})strings.push_back(s);
+    constexpr size_t NarrowFields=43*8,Header=NarrowFields+8+44*8;
+    size_t total=Header+4;
+    for(auto& s:strings)total+=(s.size()+1)*3;
+    auto block=static_cast<uint8_t*>(azimuth::heapAlloc(total,16,true));
+    if(!block)return nullptr;
+    int32_t calendar=1;std::memcpy(block+NarrowFields,&calendar,4);
+    auto at=block+Header;
+    for(size_t n=0;n<strings.size();++n) {
+        auto& s=strings[n];auto field=reinterpret_cast<char*>(at);
+        std::memcpy(at,s.c_str(),s.size()+1);at+=s.size()+1;
+        std::memcpy(block+n*8,&field,8);
+    }
+    if((at-block)&1)++at;
+    for(size_t n=0;n<=strings.size();++n) {
+        auto field=reinterpret_cast<uint16_t*>(at);
+        std::string s=n<strings.size()?strings[n]:std::string();   // the last: the locale name, empty
+        for(size_t k=0;k<=s.size();++k){uint16_t c=uint8_t(s.c_str()[k]);std::memcpy(at,&c,2);at+=2;}
+        std::memcpy(block+NarrowFields+8+n*8,&field,8);
+    }
+    return block;
+}
+// _splitpath's parts: drive "X:", directory up to the last slash, name,
+// extension from the last dot.
+struct PathParts {std::string drive,dir,name,ext;};
+PathParts splitPath(const char* path) {
+    PathParts parts;std::string p=path?path:"";
+    if(p.size()>=2&&p[1]==':'){parts.drive=p.substr(0,2);p=p.substr(2);}
+    auto slash=p.find_last_of("\\/");
+    if(slash!=std::string::npos){parts.dir=p.substr(0,slash+1);p=p.substr(slash+1);}
+    auto dot=p.find_last_of('.');
+    if(dot!=std::string::npos){parts.ext=p.substr(dot);p=p.substr(0,dot);}
+    parts.name=p;
+    return parts;
+}
+std::string madePath(const char* drive,const char* dir,const char* name,const char* ext) {
+    std::string path;
+    if(drive&&*drive){path+=drive[0];path+=':';}
+    if(dir&&*dir){path+=dir;if(path.back()!='\\'&&path.back()!='/')path+='\\';}
+    if(name)path+=name;
+    if(ext&&*ext){if(*ext!='.')path+='.';path+=ext;}
+    return path;
+}
+// A failed Win32 call as errno, for the CRT's file functions.
+int32_t fromWin32(int32_t ok) {
+    if(ok)return 0;
+    auto e=win_GetLastError();
+    lastErrno=e==2||e==3?ENOENT:e==5?EACCES:e==80||e==183?EEXIST:e==145?ENOTEMPTY:EINVAL;
+    return -1;
+}
+}
+
+// Startup and process end.
+// _PIFV initializers: the first that fails ends the table with its result.
+extern "C" int32_t win__initterm_e(void* const* first,void* const* last) {
+    for(;first<last;++first)
+        if(*first)if(auto result=int32_t(guestCall8(*first,0,0,0,0,0,0,0,0)))return result;
+    return 0;
+}
+// The engine's process ends only when the console closes the title, so the
+// CRT's end has nothing to run (_crt_atexit's table is never run either).
+extern "C" void win__cexit(void){}
+extern "C" void win__c_exit(void){}
+extern "C" void win_exit(int32_t code){stopGuest("exit("+std::to_string(code)+") chamado pelo jogo ou por uma DLL carregada");}
+extern "C" void win_terminate(void){stopGuest("terminate(): excecao C++ sem tratamento no jogo ou numa DLL carregada");}
+// Exceptions the CRT does not turn into signals go on to the next handler.
+extern "C" int32_t win__seh_filter_dll(uint32_t,void*){return 0;}   // EXCEPTION_CONTINUE_SEARCH
+extern "C" int32_t win__seh_filter_exe(uint32_t,void*){return 0;}
+extern "C" void* win__set_new_handler(void* handler) {
+    std::lock_guard<std::recursive_mutex> guard(localeLock);
+    auto old=newHandler;newHandler=handler;return old;
+}
+// The new handler (int(size_t)) frees memory and asks for another try, or gives up.
+extern "C" int32_t win__callnewh(uint64_t size) {
+    void* handler;{std::lock_guard<std::recursive_mutex> guard(localeLock);handler=newHandler;}
+    if(!handler)return 0;
+    return int32_t(guestCall8(handler,size,0,0,0,0,0,0,0))?1:0;
+}
+extern "C" void win__endthreadex(uint32_t code){win_ExitThread(code);}
+extern "C" void* win__set_invalid_parameter_handler(void* handler) {
+    std::lock_guard<std::recursive_mutex> guard(localeLock);
+    auto old=invalidParameterHandler;invalidParameterHandler=handler;return old;
+}
+// A registered handler (expression, function, file, line, reserved) runs and
+// the caller goes on, as on Windows; with none, Windows ends the process.
+extern "C" void win__invalid_parameter_noinfo(void) {
+    void* handler;{std::lock_guard<std::recursive_mutex> guard(localeLock);handler=invalidParameterHandler;}
+    if(!handler)stopGuest("CRT: parametro invalido (_invalid_parameter_noinfo) sem tratador registrado");
+    log("CRT: parametro invalido; tratador registrado chamado ("+codeCallers()+")");
+    guestCall8(handler,0,0,0,0,0,0,0,0);
+}
+extern "C" void win__invalid_parameter_noinfo_noreturn(void) {
+    stopGuest("CRT: parametro invalido (_invalid_parameter_noinfo_noreturn); o Windows encerraria o processo");
+}
+extern "C" int32_t win__configthreadlocale(int32_t){return 2;}   // _DISABLE_PER_THREAD_LOCALE
+extern "C" int32_t* win___p__commode(void){return &commitMode;}
+extern "C" int32_t win__set_fmode(int32_t mode){return mode==0x4000||mode==0x8000?0:Einval;}   // _O_TEXT, _O_BINARY
+extern "C" void win___setusermatherr(void*){}
+extern "C" void win__set_app_type(int32_t){}
+extern "C" char* win__get_narrow_winmain_command_line(void){static char empty[]="";return empty;}
+// Thread-local destructors run at exit, which never comes (see _cexit).
+extern "C" void win__register_thread_local_exe_atexit_callback(void*){}
+
+// Locale.
+extern "C" const uint16_t* win___pctype_func(void){return ctypeTable.entries+1;}
+extern "C" int32_t win__isctype_l(int32_t c,int32_t mask,void*){return ctypeBits(c)&mask;}
+// LC_ALL to LC_TIME: no names, the "C" locale's.
+extern "C" uint16_t** win____lc_locale_name_func(void){static uint16_t* names[6]={};return names;}
+extern "C" uint32_t win____lc_collate_cp_func(void){return 0;}
+extern "C" void win__lock_locales(void){localeLock.lock();}
+extern "C" void win__unlock_locales(void){localeLock.unlock();}
+extern "C" uint16_t* win__wsetlocale(int32_t,const uint16_t* locale) {
+    static uint16_t c[]={'C',0};
+    if(locale&&*locale&&!(locale[0]=='C'&&!locale[1]))log("CRT: _wsetlocale(\""+utf8(locale,length(locale))+"\") fica no locale \"C\"");
+    return c;
+}
+// _locale_t: __crt_locale_pointers' two pointers, both null (the "C" locale).
+// The *_l functions ignore it.
+extern "C" void* win__create_locale(int32_t,const char* name) {
+    if(name&&*name&&std::strcmp(name,"C"))log(std::string("CRT: _create_locale(\"")+name+"\") atendido com o locale \"C\"");
+    return azimuth::heapAlloc(16,16,true);
+}
+extern "C" void win__free_locale(void* locale){if(locale)azimuth::heapFree(locale);}
+
+// Characters and strings.
+extern "C" int32_t win_isupper(int32_t c){return ctypeBits(c)&0x1;}
+extern "C" int32_t win_islower(int32_t c){return ctypeBits(c)&0x2;}
+extern "C" int32_t win_isdigit(int32_t c){return ctypeBits(c)&0x4;}
+extern "C" int32_t win_toupper(int32_t c){return c>='a'&&c<='z'?c-32:c;}
+extern "C" int32_t win_iswascii(uint16_t c){return c<0x80;}
+extern "C" int32_t win_iswspace(uint16_t c){return (c>=9&&c<=13)||c==' '||c==0x85||c==0xa0||c==0x1680||(c>=0x2000&&c<=0x200a)||c==0x2028||c==0x2029||c==0x202f||c==0x205f||c==0x3000;}
+extern "C" int32_t win_strcpy_s(char* to,uint64_t size,const char* from){return copySecure(to,size,from,Unlimited,false);}
+extern "C" int32_t win_strcat_s(char* to,uint64_t size,const char* from){return copySecure(to,size,from,Unlimited,true);}
+extern "C" int32_t win_strncpy_s(char* to,uint64_t size,const char* from,uint64_t count) {
+    if(!count&&to&&size){to[0]=0;return 0;}
+    return copySecure(to,size,from,count,false);
+}
+extern "C" int32_t win_wcscpy_s(uint16_t* to,uint64_t size,const uint16_t* from){return copySecure(to,size,from,Unlimited,false);}
+extern "C" int32_t win_wcscat_s(uint16_t* to,uint64_t size,const uint16_t* from){return copySecure(to,size,from,Unlimited,true);}
+extern "C" int32_t win_wcsncpy_s(uint16_t* to,uint64_t size,const uint16_t* from,uint64_t count) {
+    if(!count&&to&&size){to[0]=0;return 0;}
+    return copySecure(to,size,from,count,false);
+}
+extern "C" uint64_t win_strnlen(const char* text,uint64_t limit){return text?textLength(text,limit):0;}
+extern "C" uint64_t win_wcsnlen(const uint16_t* text,uint64_t limit){return text?textLength(text,limit):0;}
+extern "C" uint64_t win___strncnt(const char* text,uint64_t limit){return text?textLength(text,limit):0;}
+extern "C" uint16_t* win__wcsdup(const uint16_t* text) {
+    if(!text)return nullptr;
+    size_t n=length(text);
+    auto copy=static_cast<uint16_t*>(azimuth::heapAlloc((n+1)*2,16,false));
+    if(!copy){lastErrno=ENOMEM;return nullptr;}
+    putText(copy,text,n);return copy;
+}
+extern "C" int32_t win__strnicmp(const char* a,const char* b,uint64_t count) {
+    for(uint64_t n=0;n<count;++n) {
+        int32_t x=lowerByte(uint8_t(a[n])),y=lowerByte(uint8_t(b[n]));
+        if(x!=y)return x-y;
+        if(!x)return 0;
+    }
+    return 0;
+}
+extern "C" int32_t win__stricmp(const char* a,const char* b){return win__strnicmp(a,b,Truncate);}
+extern "C" int32_t win__wcsnicmp(const uint16_t* a,const uint16_t* b,uint64_t count) {
+    for(uint64_t n=0;n<count;++n) {
+        int32_t x=lowerWide(a[n]),y=lowerWide(b[n]);
+        if(x!=y)return x-y;
+        if(!x)return 0;
+    }
+    return 0;
+}
+extern "C" int32_t win__wcsicmp(const uint16_t* a,const uint16_t* b){return win__wcsnicmp(a,b,Truncate);}
+extern "C" int32_t win_wcsncmp(const uint16_t* a,const uint16_t* b,uint64_t count) {
+    for(uint64_t n=0;n<count;++n) {
+        if(a[n]!=b[n])return a[n]<b[n]?-1:1;
+        if(!a[n])return 0;
+    }
+    return 0;
+}
+extern "C" uint16_t* win_wcstok_s(uint16_t* text,const uint16_t* delimiters,uint16_t** context) {
+    if(!context||!delimiters||(!text&&!*context)){lastErrno=Einval;return nullptr;}
+    auto p=text?text:*context;
+    auto isDelimiter=[&](uint16_t c){for(auto d=delimiters;*d;++d)if(*d==c)return true;return false;};
+    while(*p&&isDelimiter(*p))++p;
+    if(!*p){*context=p;return nullptr;}
+    auto token=p;
+    while(*p&&!isDelimiter(*p))++p;
+    if(*p)*p++=0;
+    *context=p;
+    return token;
+}
+// Wide to the "C" locale's bytes: above 0x7f nothing converts (EILSEQ).
+extern "C" int32_t win_wcstombs_s(uint64_t* converted,char* to,uint64_t size,const uint16_t* from,uint64_t count) {
+    if(converted)*converted=0;
+    if(!from||(to&&!size)){if(to&&size)to[0]=0;return Einval;}
+    size_t n=0;
+    for(;from[n]&&(count==Truncate||n<count);++n) {
+        if(from[n]>0x7f){if(to)to[0]=0;return 42;}   // EILSEQ
+        if(to) {
+            if(n+1>=size) {
+                if(count==Truncate){to[n]=0;if(converted)*converted=n+1;return Struncate;}
+                to[0]=0;return Erange;
+            }
+            to[n]=char(from[n]);
+        }
+    }
+    if(to)to[n]=0;
+    if(converted)*converted=n+1;
+    return 0;
+}
+
+// Number conversions.
+extern "C" int32_t win_atoi(const char* text){return text?int32_t(std::strtol(text,nullptr,10)):0;}
+extern "C" int32_t win_atol(const char* text){return win_atoi(text);}
+extern "C" int64_t win__atoi64(const char* text){return text?int64_t(std::strtoll(text,nullptr,10)):0;}
+extern "C" double win_atof(const char* text){return text?std::strtod(text,nullptr):0;}
+extern "C" int32_t win_wcstol(const uint16_t* text,uint16_t** end,int32_t base) {
+    return wideNumber<int32_t>(text,end,[&](const char* t,char** e){return win_strtol(t,e,base);});
+}
+extern "C" uint32_t win_wcstoul(const uint16_t* text,uint16_t** end,int32_t base) {
+    return wideNumber<uint32_t>(text,end,[&](const char* t,char** e){return win_strtoul(t,e,base);});
+}
+extern "C" uint64_t win__wcstoui64(const uint16_t* text,uint16_t** end,int32_t base) {
+    return wideNumber<uint64_t>(text,end,[&](const char* t,char** e){return win__strtoui64(t,e,base);});
+}
+extern "C" double win_wcstod(const uint16_t* text,uint16_t** end) {
+    return wideNumber<double>(text,end,[](const char* t,char** e){return win_strtod(t,e);});
+}
+extern "C" float win_strtof(const char* text,char** end){errno=0;float v=std::strtof(text,end);if(errno)lastErrno=errno;return v;}
+extern "C" float win_wcstof(const uint16_t* text,uint16_t** end) {
+    return wideNumber<float>(text,end,[](const char* t,char** e){return win_strtof(t,e);});
+}
+extern "C" int32_t win__wtoi(const uint16_t* text){return win_wcstol(text,nullptr,10);}
+extern "C" int32_t win__wtol(const uint16_t* text){return win_wcstol(text,nullptr,10);}
+extern "C" double win__strtod_l(const char* text,char** end,void*){return win_strtod(text,end);}
+extern "C" double win__wcstod_l(const uint16_t* text,uint16_t** end,void*){return win_wcstod(text,end);}
+extern "C" int64_t win__strtoi64_l(const char* text,char** end,int32_t base,void*){return win__strtoi64(text,end,base);}
+extern "C" uint64_t win__strtoui64_l(const char* text,char** end,int32_t base,void*){return win__strtoui64(text,end,base);}
+// Base 10 is signed; other radixes print the 32-bit pattern.
+extern "C" int32_t win__itoa_s(int32_t value,char* text,uint64_t size,int32_t radix) {
+    bool negative=radix==10&&value<0;
+    return integerText(negative?uint64_t(-int64_t(value)):uint64_t(uint32_t(value)),negative,text,size,radix);
+}
+extern "C" char* win__itoa(int32_t value,char* text,int32_t radix){win__itoa_s(value,text,34,radix);return text;}
+extern "C" int32_t win__itow_s(int32_t value,uint16_t* text,uint64_t size,int32_t radix) {
+    bool negative=radix==10&&value<0;
+    return integerText(negative?uint64_t(-int64_t(value)):uint64_t(uint32_t(value)),negative,text,size,radix);
+}
+extern "C" int32_t win__i64toa_s(int64_t value,char* text,uint64_t size,int32_t radix) {
+    bool negative=radix==10&&value<0;
+    return integerText(negative?0-uint64_t(value):uint64_t(value),negative,text,size,radix);
+}
+extern "C" int32_t win__ui64toa_s(uint64_t value,char* text,uint64_t size,int32_t radix){return integerText(value,false,text,size,radix);}
+extern "C" int32_t win__i64tow_s(int64_t value,uint16_t* text,uint64_t size,int32_t radix) {
+    bool negative=radix==10&&value<0;
+    return integerText(negative?0-uint64_t(value):uint64_t(value),negative,text,size,radix);
+}
+extern "C" int32_t win__ui64tow_s(uint64_t value,uint16_t* text,uint64_t size,int32_t radix){return integerText(value,false,text,size,radix);}
+// ldiv_t is 8 bytes and comes back in rax: the quotient low, the remainder high.
+extern "C" uint64_t win_ldiv(int32_t numerator,int32_t denominator) {
+    if(!denominator)stopGuest("ldiv: divisao por zero");
+    int32_t quotient=numerator/denominator,remainder=numerator%denominator;
+    return uint64_t(uint32_t(quotient))|(uint64_t(uint32_t(remainder))<<32);
+}
+extern "C" void win__splitpath(const char* path,char* drive,char* dir,char* name,char* ext) {
+    auto parts=splitPath(path);
+    if(drive)std::strcpy(drive,parts.drive.c_str());
+    if(dir)std::strcpy(dir,parts.dir.c_str());
+    if(name)std::strcpy(name,parts.name.c_str());
+    if(ext)std::strcpy(ext,parts.ext.c_str());
+}
+extern "C" int32_t win__splitpath_s(const char* path,char* drive,uint64_t driveSize,char* dir,uint64_t dirSize,char* name,uint64_t nameSize,char* ext,uint64_t extSize) {
+    if(!path)return Einval;
+    auto parts=splitPath(path);
+    struct Field {char* to;uint64_t size;const std::string* text;};
+    Field fields[4]={{drive,driveSize,&parts.drive},{dir,dirSize,&parts.dir},{name,nameSize,&parts.name},{ext,extSize,&parts.ext}};
+    for(auto& f:fields)
+        if(f.to&&f.text->size()+1>f.size){for(auto& g:fields)if(g.to&&g.size)g.to[0]=0;return Erange;}
+    for(auto& f:fields)if(f.to)std::memcpy(f.to,f.text->c_str(),f.text->size()+1);
+    return 0;
+}
+extern "C" void win__makepath(char* path,const char* drive,const char* dir,const char* name,const char* ext) {
+    if(path)std::strcpy(path,madePath(drive,dir,name,ext).c_str());
+}
+extern "C" int32_t win__makepath_s(char* path,uint64_t size,const char* drive,const char* dir,const char* name,const char* ext) {
+    if(!path||!size)return Einval;
+    auto made=madePath(drive,dir,name,ext);
+    if(made.size()+1>size){path[0]=0;return Erange;}
+    std::memcpy(path,made.c_str(),made.size()+1);return 0;
+}
+
+// Math.
+extern "C" float win_expf(float x){return std::exp(x);}
+extern "C" float win_logf(float x){return std::log(x);}
+extern "C" float win_log10f(float x){return std::log10(x);}
+extern "C" float win_log2f(float x){return std::log2(x);}
+extern "C" float win_cosf(float x){return std::cos(x);}
+extern "C" float win_tanf(float x){return std::tan(x);}
+extern "C" float win_acosf(float x){return std::acos(x);}
+extern "C" float win_asinf(float x){return std::asin(x);}
+extern "C" float win_atanf(float x){return std::atan(x);}
+extern "C" float win_tanhf(float x){return std::tanh(x);}
+extern "C" float win_atan2f(float y,float x){return std::atan2(y,x);}
+extern "C" float win_powf(float x,float y){return std::pow(x,y);}
+extern "C" float win_fmodf(float x,float y){return std::fmod(x,y);}
+extern "C" float win_fmaxf(float x,float y){return std::fmax(x,y);}
+extern "C" float win_lgammaf(float x){return std::lgamma(x);}
+extern "C" double win_log2(double x){return std::log2(x);}
+extern "C" double win_lgamma(double x){return std::lgamma(x);}
+extern "C" double win_lgammal(double x){return std::lgamma(x);}   // long double is a double on Windows
+extern "C" double win_fmod(double x,double y){return std::fmod(x,y);}
+extern "C" double win_fmin(double x,double y){return std::fmin(x,y);}
+extern "C" double win_copysign(double x,double y){return std::copysign(x,y);}
+extern "C" double win_ldexp(double x,int32_t exponent){return std::ldexp(x,exponent);}
+extern "C" int32_t win__finite(double x){return std::isfinite(x);}
+extern "C" int32_t win__finitef(float x){return std::isfinite(x);}
+extern "C" int32_t win__isnan(double x){return std::isnan(x);}
+extern "C" int32_t win__isnanf(float x){return std::isnan(x);}
+extern "C" int16_t win__dclass(double x){return fpClass(x);}
+extern "C" int16_t win__fdclass(float x){return fpClass(x);}
+extern "C" int16_t win__fdtest(float* x){return x?fpClass(*x):0;}
+extern "C" int32_t win__dsign(double x){return std::signbit(x)?0x8000:0;}
+extern "C" int32_t win__fdsign(float x){return std::signbit(x)?0x8000:0;}
+extern "C" void win_srand(uint32_t seed){std::srand(seed);}   // rand is std::rand's
+extern "C" int64_t win__time64(int64_t* out){int64_t now=int64_t(std::time(nullptr));if(out)*out=now;return now;}
+
+// Streams.
+extern "C" int32_t win_fgetc(void* file){return win_getc(file);}
+extern "C" uint16_t win_fgetwc(void* file){return win_getwc(file);}
+// Sharing modes mean nothing to the host's files.
+extern "C" void* win__fsopen(const char* path,const char* mode,int32_t){return win_fopen(path,mode);}
+extern "C" void* win__wfsopen(const uint16_t* path,const uint16_t* mode,int32_t){return win__wfopen(path,mode);}
+extern "C" int32_t win_fopen_s(void** file,const char* path,const char* mode) {
+    if(!file)return Einval;
+    *file=nullptr;
+    if(!path||!mode)return Einval;
+    lastErrno=0;
+    *file=win_fopen(path,mode);
+    return *file?0:(lastErrno?lastErrno:ENOENT);
+}
+extern "C" int32_t win__fseeki64(void* file,int64_t offset,int32_t origin) {
+    return logStream(file)?-1:fseeko(hostFile(file),off_t(offset),origin);
+}
+extern "C" int32_t win__get_stream_buffer_pointers(void* file,char*** base,char*** pointer,int32_t** count) {
+    if(!file)return Einval;
+    std::lock_guard<std::mutex> guard(streamBuffersLock);
+    auto& buffer=streamBuffers[file];
+    if(!buffer)buffer=std::make_unique<StreamBuffer>();
+    if(base)*base=&buffer->base;
+    if(pointer)*pointer=&buffer->pointer;
+    if(count)*count=&buffer->count;
+    return 0;
+}
+// stdout and stderr go to the log a line at a time, under their own lock.
+extern "C" void win__lock_file(void* file){if(file&&!logStream(file))flockfile(hostFile(file));}
+extern "C" void win__unlock_file(void* file){if(file&&!logStream(file))funlockfile(hostFile(file));}
+// sprintf_s: the whole text, or an empty buffer and -1.
+extern "C" int32_t win___stdio_common_vsprintf_s(uint64_t,char* buffer,uint64_t count,const char* text,void*,const void* arguments) {
+    return win_vsprintf_s(buffer,count,text,arguments);
+}
+extern "C" int32_t win___stdio_common_vsnprintf_s(uint64_t,char* buffer,uint64_t count,uint64_t maxCount,const char* text,void*,const void* arguments) {
+    if(!buffer||!count||!text){if(buffer&&count)buffer[0]=0;return -1;}
+    auto out=format(text,static_cast<const uint64_t*>(arguments));
+    return boundedOutput(buffer,count,maxCount,out.data(),out.size());
+}
+// swprintf: with no buffer, the length; cut, -1 (as __stdio_common_vsprintf).
+extern "C" int32_t win___stdio_common_vswprintf(uint64_t options,uint16_t* buffer,uint64_t count,const uint16_t* text,void*,const void* arguments) {
+    if(!text)return -1;
+    auto out=wideOutput(text,options,arguments);
+    auto chars=reinterpret_cast<const uint16_t*>(out.data());
+    if(!buffer||!count)return int32_t(out.size());
+    if(out.size()<count){putText(buffer,chars,out.size());return int32_t(out.size());}
+    putText(buffer,chars,size_t(count-1));
+    return options&StandardSnprintf?int32_t(out.size()):-1;
+}
+extern "C" int32_t win___stdio_common_vswprintf_s(uint64_t options,uint16_t* buffer,uint64_t count,const uint16_t* text,void*,const void* arguments) {
+    if(!buffer||!count||!text){if(buffer&&count)buffer[0]=0;return -1;}
+    auto out=wideOutput(text,options,arguments);
+    if(out.size()+1>count){buffer[0]=0;return -1;}
+    putText(buffer,reinterpret_cast<const uint16_t*>(out.data()),out.size());return int32_t(out.size());
+}
+extern "C" int32_t win___stdio_common_vsnwprintf_s(uint64_t options,uint16_t* buffer,uint64_t count,uint64_t maxCount,const uint16_t* text,void*,const void* arguments) {
+    if(!buffer||!count||!text){if(buffer&&count)buffer[0]=0;return -1;}
+    auto out=wideOutput(text,options,arguments);
+    return boundedOutput(buffer,count,maxCount,reinterpret_cast<const uint16_t*>(out.data()),out.size());
+}
+// swscanf: input and format as UTF-8 through the narrow scanner. The text
+// conversions that store wide characters (%s %c %[ by the width rules, as
+// in narrowFormat) are read into the host's buffers and copied as UTF-16.
+extern "C" int32_t win___stdio_common_vswscanf(uint64_t options,const uint16_t* input,uint64_t count,const uint16_t* text,void* locale,const void* arguments) {
+    if(!input||!text)return -1;
+    auto source=utf8(input,count==Truncate?length(input):textLength(input,count));
+    std::string fmt=utf8(text,length(text)),plain;
+    bool wideDefault=(options&LegacyWideSpecifiers)!=0;
+    std::vector<bool> wideTargets;   // per argument slot
+    for(size_t n=0;n<fmt.size();++n) {
+        plain+=fmt[n];
+        if(fmt[n]!='%')continue;
+        size_t m=n+1;
+        if(m<fmt.size()&&fmt[m]=='%'){plain+='%';n=m;continue;}
+        bool skip=m<fmt.size()&&fmt[m]=='*';
+        while(m<fmt.size()&&(fmt[m]=='*'||std::isdigit(uint8_t(fmt[m]))))plain+=fmt[m++];
+        int width=0;   // 1 narrow (h), 2 wide (l, w)
+        while(m<fmt.size()&&std::strchr("hlwLIjzt",fmt[m])) {
+            if(fmt[m]=='h')width=1;else if(fmt[m]=='l'||fmt[m]=='w')width=2;
+            plain+=fmt[m++];
+        }
+        if(m>=fmt.size())break;
+        char c=fmt[m];
+        bool textual=c=='s'||c=='c'||c=='['||c=='S'||c=='C';
+        if(textual) {
+            if(width)plain.resize(plain.size()-1);   // the narrow scanner reads the text itself
+            if(c=='S'||c=='C')fmt[m]=char(c+32);
+        }
+        if(!skip)wideTargets.push_back(textual&&(width?width==2:(c=='S'||c=='C')?!wideDefault:wideDefault));
+        n=m-1;
+    }
+    // Wide targets get a host buffer filled with 0xff, a byte UTF-8 never
+    // has: one written to starts with something else.
+    auto args=static_cast<const uint64_t*>(arguments);
+    std::vector<uint64_t> slots(args,args+wideTargets.size());
+    std::vector<std::vector<char>> buffers(wideTargets.size());
+    for(size_t k=0;k<wideTargets.size();++k)
+        if(wideTargets[k]){buffers[k].assign(source.size()+2,char(0xff));slots[k]=reinterpret_cast<uint64_t>(buffers[k].data());}
+    auto assigned=win___stdio_common_vsscanf(0,source.c_str(),Truncate,plain.c_str(),locale,slots.data());
+    for(size_t k=0;k<wideTargets.size();++k) {
+        if(!wideTargets[k]||uint8_t(buffers[k][0])==0xff)continue;
+        size_t n=0;while(n<buffers[k].size()&&uint8_t(buffers[k][n])!=0xff&&buffers[k][n])++n;
+        bool terminated=n<buffers[k].size()&&!buffers[k][n];
+        auto wide=utf16(std::string(buffers[k].data(),n));
+        auto to=reinterpret_cast<uint16_t*>(args[k]);
+        std::memcpy(to,wide.data(),wide.size()*2);
+        if(terminated)to[wide.size()]=0;
+    }
+    return assigned;
+}
+
+// Files by name, through the Win32 functions (the same mounts and errors).
+extern "C" int32_t win__wremove(const uint16_t* path){return fromWin32(win_DeleteFileW(path));}
+extern "C" int32_t win__wrename(const uint16_t* from,const uint16_t* to){return fromWin32(win_MoveFileExW(from,to,0));}
+extern "C" int32_t win__wrmdir(const uint16_t* path){return fromWin32(win_RemoveDirectoryW(path));}
+extern "C" int32_t win__wchdir(const uint16_t* path){return fromWin32(win_SetCurrentDirectoryW(path));}
+extern "C" uint16_t* win__wgetcwd(uint16_t* buffer,int32_t size) {
+    uint16_t path[1024];
+    uint32_t n=win_GetCurrentDirectoryW(1024,path);
+    if(!n||n>=1024){lastErrno=ERANGE;return nullptr;}
+    if(!buffer) {
+        size_t want=size>int32_t(n)?size_t(size):size_t(n)+1;
+        buffer=static_cast<uint16_t*>(azimuth::heapAlloc(want*2,16,false));
+        if(!buffer){lastErrno=ENOMEM;return nullptr;}
+    }else if(size<=int32_t(n)){lastErrno=ERANGE;return nullptr;}
+    putText(buffer,path,n);
+    return buffer;
+}
+
+// msvcp140's time names (its _Locinfo).
+extern "C" uint64_t win__Strftime(char* to,uint64_t size,const char* format,const void* time,void*){return win_strftime(to,size,format,time);}
+extern "C" uint64_t win__Wcsftime(uint16_t* to,uint64_t size,const uint16_t* format,const void* time,void*){return win_wcsftime(to,size,format,time);}
+extern "C" char* win__Getdays(void){return heapText<char>(joined(dayAbbr,dayName,7));}
+extern "C" char* win__Getmonths(void){return heapText<char>(joined(monthAbbr,monthName,12));}
+extern "C" uint16_t* win__W_Getdays(void){return heapText<uint16_t>(joined(dayAbbr,dayName,7));}
+extern "C" uint16_t* win__W_Getmonths(void){return heapText<uint16_t>(joined(monthAbbr,monthName,12));}
+extern "C" void* win__Gettnames(void){return timeNames();}
+extern "C" void* win__W_Gettnames(void){return timeNames();}
+
+// ---- The engine's file wrapper and the game's DLLs (title 1.56) -------------
+// The engine wraps the game's fopen family and asks "the universal C
+// runtime" by name for _errno, __doserrno and _wfopen_s, stopping when one
+// is missing (azimuth+0x183a50 and 0x183bd0).
+namespace {
+thread_local uint32_t lastDosErrno=0;
+}
+// The operating system error behind the last CRT failure.
+extern "C" uint32_t* win___doserrno(void){return &lastDosErrno;}
+extern "C" int32_t win__wfopen_s(void** file,const uint16_t* path,const uint16_t* mode) {
+    if(!file)return Einval;
+    *file=nullptr;
+    if(!path||!mode)return Einval;
+    lastErrno=0;
+    *file=win__wfopen(path,mode);
+    if(*file)return 0;
+    lastDosErrno=win_GetLastError();
+    return lastErrno?lastErrno:ENOENT;
+}
+extern "C" int64_t win__wtoi64(const uint16_t* text) {
+    return wideNumber<int64_t>(text,nullptr,[](const char* t,char** e){return win__strtoi64(t,e,10);});
+}
+extern "C" uint64_t win_wcstoull(const uint16_t* text,uint16_t** end,int32_t base) {
+    return wideNumber<uint64_t>(text,end,[&](const char* t,char** e){return win__strtoui64(t,e,base);});
 }

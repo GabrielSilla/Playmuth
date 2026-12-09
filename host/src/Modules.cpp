@@ -85,6 +85,7 @@ std::string hostLibrary(std::string name) {
     name=baseName(name);
     if(name.rfind("api-ms-win-core-",0)==0)name="kernel32";
     if(name.rfind("api-ms-win-crt-",0)==0)name="msvcrt";   // the Universal CRT (FFmpeg's DLLs)
+    if(name=="ucrtbase")name="msvcrt";   // and its own DLL (Forza Horizon 3)
     for(auto& c:name)if(c=='-')c='_';
     return name;
 }

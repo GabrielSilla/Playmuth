@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 
 // The Vulkan driver behind the host's vulkan-1.dll: on the PS5 the RADV
 // module shipped in the title folder (radv/, title 1.27), loaded the way GPU probe 0.20-0.22
@@ -8,4 +9,12 @@ namespace azimuth::gpu {
 // kept loaded until the process ends; null, with the reason logged, when
 // there is no driver (a payload, a missing or unknown module).
 void* driverInstanceProcAddr();
+// Device memory alive through vkAllocateMemory, its peak, its largest
+// allocations and the failures (Vulkan.cpp, title 1.57).
+struct VulkanMemoryStats {
+    uint64_t liveBytes=0,liveCount=0,peakBytes=0,largestLive=0,failures=0,lastFailedSize=0;
+    uint64_t typeBytes[32]{};
+    uint64_t allocatedSince=0,freedSince=0;   // since the last stats call
+};
+VulkanMemoryStats vulkanMemoryStats();
 }

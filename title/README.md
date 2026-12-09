@@ -1,4 +1,60 @@
-# Playmuth (Azimuth_PS5 como título) — 1.53
+# Playmuth (Azimuth_PS5 como título) — 1.62
+
+**Build 1.62 (09/12/2026):** o overlay de FPS e memória com metade do tamanho (escala 3 em 4K, 2 em 1080p) e mais perto da borda. Pacote `dist/Playmuth-1.62.zip`.
+
+**Build 1.61 (09/12/2026):** overlay no canto inferior direito da tela com o FPS e a memória direta em uso (cores de alerta perto do limite), copiado para a imagem do swap chain antes de cada present. Pacote `dist/Playmuth-1.61.zip`.
+
+**Build 1.60 (09/12/2026):**
+
+- **Reserva de páginas:** o heap do host guarda até 256 MiB das páginas que devolve e as reusa nos recommits, em vez de pedir pedaços novos ao kernel a cada vez. Isso combate a fragmentação, que fazia o maior trecho livre encolher em sessões longas.
+- **Contador corrigido:** o "direta em uso" do relatório volta a contar tudo.
+- **PNG comprimido:** os PNGs dos saves de carro agora são comprimidos (deflate com filtros), cerca de 3 a 4 vezes menores.
+
+Pacote `dist/Playmuth-1.60.zip`.
+
+**Build 1.59 (09/12/2026):** corrige o "Saving" infinito do Forza Horizon 3 depois de modificar o carro. O motor codifica uma imagem JPEG com WIC num stream de `CreateStreamOnHGlobal`, que o host recusava. Agora o host oferece:
+
+- um `IStream` de memória própria;
+- os codificadores WIC de JPEG, PNG e BMP;
+- `CreateBitmapFromMemory`.
+
+Pacote `dist/Playmuth-1.59.zip`.
+
+**Build 1.58 (09/12/2026):** correção de memória do alocador do host. O relatório do 1.57 mostrou que, no Forza Horizon 3, o heap guardava 2,3 GB livres em blocos de 160 a 768 KiB, mais do que tinha em uso, e por isso os 12 GiB se esgotavam. O 1.58 muda duas coisas:
+
+- blocos livres de 64 KiB ou mais devolvem suas páginas à memória direta (o cabeçalho continua mapeado);
+- um shard sem bloco livre busca nos outros antes de abrir uma arena nova.
+
+As liberações duplas agora são registradas com quem chamou. Pacote `dist/Playmuth-1.58.zip`.
+
+**Build 1.57 (09/12/2026):** diagnóstico de memória. Com o 1.56, o Forza Horizon 3 ficou jogável por cerca de 10 min e então esgotou os 12 GiB de memória direta ("The PC ran out of memory"). A cada 10 s, e também na parada, o `host.txt` agora traz uma linha "Memoria por origem", que divide o uso entre:
+
+- heap do host: vivo, quarentena, listas livres por classe, sobras e blocos grandes;
+- commits de `VirtualAlloc` e seções;
+- memória da GPU: `vkAllocateMemory` viva, pico e por tipo;
+- a parte não explicada.
+
+Nada muda no comportamento. Pacote `dist/Playmuth-1.57.zip`.
+
+**Build 1.56 (09/12/2026):** com o 1.55, o Forza Horizon 3 abriu e apresentou quadros. Logo depois, o wrapper de arquivos do motor parou com "The universal C runtime's export unavailable: __doserrno". O 1.56 traz:
+
+- `__doserrno` e `_wfopen_s`, que o wrapper pede por nome;
+- `_wtoi64` e `wcstoull`;
+- as funções de combase das DLLs do `Mount`: HSTRING vazio e com nulo embutido, origem de erro WinRT, `CoCreateInstanceEx` e `StringFromGUID2`.
+
+Pacote `dist/Playmuth-1.56.zip`. Teste no PS5 pendente.
+
+**Build 1.55 (09/12/2026):** imports do Forza Horizon 3 com o motor 1.0.4. O 1.54 parava no DllMain do `msvcp140` com `api-ms-win-crt-runtime!_initterm_e` sem adaptação. O 1.55 traz:
+
+- 141 funções da Universal CRT;
+- `ucrtbase.dll` servido pelo msvcrt do host;
+- HSTRINGs do combase;
+- Winsock sem rede, com ordinais;
+- `CreateFile2`, `CopyFile2` e `RtlUnwind`.
+
+Detalhes em `HISTORICO_DE_ALTERACOES.md`. Pacote `dist/Playmuth-1.55.zip`. Teste no PS5 pendente.
+
+**Build 1.54 (05/11/2026):** suporte inicial ao Azimuth 1.0.4, com perfil por SHA-256 e os imports novos `IsIconic` e `GetFileTime`. Pacote `dist/Playmuth-1.54.zip`. Validação de execução no PS5 pendente; o estado de gameplay confirmado abaixo se refere ao motor 1.0.2.
 
 **Estado atual (02/11/2026):** o jogo roda perfeitamente no PS5 com o motor Azimuth 1.0.2: 4K, MSAA 4x, 60 FPS, sem engasgos, controle funcionando. Pacote `dist/Playmuth-1.53.zip` (titleId FAKE78002). Desde a 1.52 o título se chama **Playmuth**, para a distribuição pública.
 

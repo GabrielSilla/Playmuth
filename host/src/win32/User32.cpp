@@ -505,6 +505,7 @@ extern "C" int32_t win_EnableWindow(void* window,int32_t enable) {
 extern "C" int32_t win_IsWindowEnabled(void* window){return W().enabled(window);}
 extern "C" int32_t win_IsWindow(void* window){return W().exists(window);}
 extern "C" int32_t win_IsWindowVisible(void* window){return W().visible(window);}
+extern "C" int32_t win_IsIconic(void* window){return (W().getLong(window,GwlStyle)&0x20000000)!=0;} // WS_MINIMIZE
 extern "C" void* win_GetWindow(void* window,uint32_t command) {
     if(!W().exists(window)){setLastError(ErrorInvalidWindowHandle);return nullptr;}
     // Only top-level windows exist: none has an owner, popups or children.

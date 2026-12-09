@@ -39,6 +39,9 @@ std::string bulkWriteReport();
 std::string repeatedAudioReport();
 std::string handleContentionReport();
 std::string directReleaseReport();
+// Direct memory behind committed VirtualAlloc blocks, code blocks in flexible
+// memory and live sections, in bytes (Memory.cpp, the memory report).
+void virtualMemoryUse(uint64_t& committedDirect,uint64_t& executableFlexible,uint64_t& sections);
 std::vector<std::string> memorySlowEvents();
 
 size_t length(const uint16_t* text);

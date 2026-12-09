@@ -71,3 +71,22 @@ extern "C" int32_t win_BCryptGenRandom(void*,uint8_t* buffer,uint32_t size,uint3
     for(uint32_t n=0;n<size;){uint64_t value=random();for(int k=0;k<8&&n<size;++k,++n)buffer[n]=uint8_t(value>>(8*k));}
     return 0;
 }
+// The two sizes a hash's caller asks for (title 1.55, Forza Horizon 3):
+// ObjectLength (the hash object buffer, which the host leaves unused) and
+// HashDigestLength. Other properties are a diagnostic stop.
+extern "C" int32_t win_BCryptGetProperty(void* object,const uint16_t* property,uint8_t* output,uint32_t size,uint32_t* result,uint32_t flags) {
+    if(!property||!result||flags)return StatusInvalidParameter;
+    size_t digest;
+    if(auto a=findHandleOf<Algorithm>(object))digest=azimuth::Hash(a->kind).size();
+    else if(auto h=findHandleOf<HashObject>(object))digest=h->hash.size();
+    else return StatusInvalidHandle;
+    auto name=text(property);
+    uint32_t value;
+    if(name=="ObjectLength")value=64;
+    else if(name=="HashDigestLength")value=uint32_t(digest);
+    else unsupported("BCryptGetProperty da propriedade "+name);
+    *result=4;
+    if(!output)return StatusSuccess;
+    if(size<4)return int32_t(0xc0000023);   // STATUS_BUFFER_TOO_SMALL
+    std::memcpy(output,&value,4);return StatusSuccess;
+}

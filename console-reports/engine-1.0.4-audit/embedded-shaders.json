@@ -1,0 +1,420 @@
+[
+  {
+    "rva": "0x6c5470",
+    "size": 668,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6c5710",
+    "size": 3564,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6c6500",
+    "size": 4588,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6c76f0",
+    "size": 4648,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6c8aa0",
+    "size": 1924,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6c9230",
+    "size": 2336,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6c9ba0",
+    "size": 716,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6c9e70",
+    "size": 4840,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6cb1a0",
+    "size": 2536,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6cbb90",
+    "size": 3504,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6cc940",
+    "size": 1392,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6cceb0",
+    "size": 1248,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6cd390",
+    "size": 5944,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6cead0",
+    "size": 2476,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6cf4d0",
+    "size": 2396,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6cfe40",
+    "size": 1864,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6d0590",
+    "size": 1984,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6d0d50",
+    "size": 5884,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6d2450",
+    "size": 776,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6d2760",
+    "size": 1804,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6d2e80",
+    "size": 4900,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6d41b0",
+    "size": 3068,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6d4e20",
+    "size": 1308,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6d53a0",
+    "size": 1812,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6d5ac0",
+    "size": 1452,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6d6070",
+    "size": 1804,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6d6780",
+    "size": 3008,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6eec80",
+    "size": 736,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6fc5d0",
+    "size": 3496,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6fe0e0",
+    "size": 1468,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6fe6a0",
+    "size": 1032,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6feab0",
+    "size": 668,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6fed50",
+    "size": 2008,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x6ff530",
+    "size": 32836,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x70e550",
+    "size": 668,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x70e7f0",
+    "size": 3956,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x717ff0",
+    "size": 524,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  },
+  {
+    "rva": "0x719880",
+    "size": 716,
+    "chunks": [
+      "RDEF",
+      "ISGN",
+      "OSGN",
+      "SHEX",
+      "STAT"
+    ]
+  }
+]

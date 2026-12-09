@@ -28,6 +28,72 @@
 #undef VK_COMMAND
 #undef VK_RESULT_COMMAND
 
+// Device memory counted for the memory report (title 1.57): these two take
+// the place of the generated adapters (listed first in the table below) and
+// share their driver slots.
+static __attribute__((ms_abi)) VkResult ms_countedAllocateMemory(VkDevice device,const VkMemoryAllocateInfo* info,
+                                                                 const VkAllocationCallbacks* allocator,VkDeviceMemory* memory) {
+    VkResult result=driver_vkAllocateMemory(device,info,hostVulkanAllocator(allocator),memory);
+    if(result>=0&&info&&memory)hostVulkanMemoryAllocated((uint64_t)(uintptr_t)*memory,info->allocationSize,info->memoryTypeIndex);
+    else if(result<0) {
+        hostVulkanError("vkAllocateMemory",(int32_t)result);
+        hostVulkanMemoryFailed(info?info->allocationSize:0,info?info->memoryTypeIndex:0,(int32_t)result);
+    }
+    return result;
+}
+static __attribute__((ms_abi)) void ms_countedFreeMemory(VkDevice device,VkDeviceMemory memory,const VkAllocationCallbacks* allocator) {
+    // Forgotten first: once freed, the driver may give the handle to another allocation.
+    if(memory)hostVulkanMemoryFreed((uint64_t)(uintptr_t)memory);
+    driver_vkFreeMemory(device,memory,hostVulkanAllocator(allocator));
+}
+
+// The overlay (title 1.61): these also take the place of generated adapters
+// and share their driver slots.
+static __attribute__((ms_abi)) VkResult ms_overlayCreateDevice(VkPhysicalDevice physicalDevice,const VkDeviceCreateInfo* info,
+                                                               const VkAllocationCallbacks* allocator,VkDevice* device) {
+    VkResult result=driver_vkCreateDevice(physicalDevice,info,hostVulkanAllocator(allocator),device);
+    if(result>=0&&device)hostOverlayDevice(physicalDevice,*device);
+    else if(result<0)hostVulkanError("vkCreateDevice",(int32_t)result);
+    return result;
+}
+static __attribute__((ms_abi)) void ms_overlayGetDeviceQueue(VkDevice device,uint32_t family,uint32_t index,VkQueue* queue) {
+    driver_vkGetDeviceQueue(device,family,index,queue);
+    if(queue&&*queue)hostOverlayQueue(device,family,*queue);
+}
+static __attribute__((ms_abi)) void ms_overlayGetDeviceQueue2(VkDevice device,const VkDeviceQueueInfo2* info,VkQueue* queue) {
+    driver_vkGetDeviceQueue2(device,info,queue);
+    if(info&&queue&&*queue)hostOverlayQueue(device,info->queueFamilyIndex,*queue);
+}
+// The swap chain's images also take transfer writes, so the overlay can be
+// copied into them; created as asked if the driver refuses that.
+static __attribute__((ms_abi)) VkResult ms_overlayCreateSwapchainKHR(VkDevice device,const VkSwapchainCreateInfoKHR* info,
+                                                                     const VkAllocationCallbacks* allocator,VkSwapchainKHR* swapchain) {
+    VkResult result=VK_ERROR_INITIALIZATION_FAILED;int32_t added=0;
+    if(info&&!(info->imageUsage&VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+        VkSwapchainCreateInfoKHR copy=*info;copy.imageUsage|=VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        result=driver_vkCreateSwapchainKHR(device,&copy,hostVulkanAllocator(allocator),swapchain);
+        added=result>=0;
+    }
+    if(!added)result=driver_vkCreateSwapchainKHR(device,info,hostVulkanAllocator(allocator),swapchain);
+    if(result>=0&&swapchain)hostOverlaySwapchain(device,(uint64_t)*swapchain,info,added||(info&&(info->imageUsage&VK_IMAGE_USAGE_TRANSFER_DST_BIT)));
+    else if(result<0)hostVulkanError("vkCreateSwapchainKHR",(int32_t)result);
+    return result;
+}
+static __attribute__((ms_abi)) void ms_overlayDestroySwapchainKHR(VkDevice device,VkSwapchainKHR swapchain,const VkAllocationCallbacks* allocator) {
+    if(swapchain)hostOverlaySwapchainDestroyed(device,(uint64_t)swapchain);
+    driver_vkDestroySwapchainKHR(device,swapchain,hostVulkanAllocator(allocator));
+}
+static __attribute__((ms_abi)) VkResult ms_overlayQueuePresentKHR(VkQueue queue,const VkPresentInfoKHR* info) {
+    VkPresentInfoKHR copy;uint64_t replacement=0;
+    if(info&&hostOverlayPresent(queue,info,&replacement)) {
+        copy=*info;copy.waitSemaphoreCount=1;copy.pWaitSemaphores=(const VkSemaphore*)&replacement;
+        info=&copy;
+    }
+    VkResult result=driver_vkQueuePresentKHR(queue,info);
+    if(result<0)hostVulkanError("vkQueuePresentKHR",(int32_t)result);
+    return result;
+}
+
 static __attribute__((ms_abi)) VkResult ms_vkCreateInstance(
     const VkInstanceCreateInfo* info,const VkAllocationCallbacks* allocator,VkInstance* instance) {
     hostVulkanAllocator(allocator);
@@ -56,6 +122,14 @@ static __attribute__((ms_abi)) VkResult ms_vkEnumerateDeviceExtensionProperties(
 #define VK_COMMAND(ret,name,params,args) {#name,(const void*)&ms_##name,(void**)&driver_##name},
 #define VK_RESULT_COMMAND(ret,name,params,args) {#name,(const void*)&ms_##name,(void**)&driver_##name},
 const GuestVulkanCommand guestVulkanCommands[]={
+    {"vkAllocateMemory",(const void*)&ms_countedAllocateMemory,(void**)&driver_vkAllocateMemory},
+    {"vkFreeMemory",(const void*)&ms_countedFreeMemory,(void**)&driver_vkFreeMemory},
+    {"vkCreateDevice",(const void*)&ms_overlayCreateDevice,(void**)&driver_vkCreateDevice},
+    {"vkGetDeviceQueue",(const void*)&ms_overlayGetDeviceQueue,(void**)&driver_vkGetDeviceQueue},
+    {"vkGetDeviceQueue2",(const void*)&ms_overlayGetDeviceQueue2,(void**)&driver_vkGetDeviceQueue2},
+    {"vkCreateSwapchainKHR",(const void*)&ms_overlayCreateSwapchainKHR,(void**)&driver_vkCreateSwapchainKHR},
+    {"vkDestroySwapchainKHR",(const void*)&ms_overlayDestroySwapchainKHR,(void**)&driver_vkDestroySwapchainKHR},
+    {"vkQueuePresentKHR",(const void*)&ms_overlayQueuePresentKHR,(void**)&driver_vkQueuePresentKHR},
 #include "vulkan_commands.inc"
     {"vkCreateInstance",(const void*)&ms_vkCreateInstance,0},
     {"vkCreateWin32SurfaceKHR",(const void*)&ms_vkCreateWin32SurfaceKHR,0},

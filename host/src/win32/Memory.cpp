@@ -117,11 +117,14 @@ int hostProtection(uint32_t protect) {
 
 // A pagefile-backed section (CreateFileMapping with no file): shared memory
 // that views map at any address.
+// Bytes of all live sections, for the memory report (title 1.57).
+std::atomic<uint64_t> sectionBytes{0};
 struct Section:Object {
     uint64_t size=0;uint32_t protect=0;
     int fd=-1;int64_t physical=-1;
     ~Section() override {
         if(fd>=0)close(fd);
+        sectionBytes.fetch_sub(size);
 #if !defined(__linux__)
         if(physical>=0)sceKernelReleaseDirectMemory(physical,size);
 #endif
@@ -508,6 +511,7 @@ void* createSection(uint64_t size,uint32_t protect) {
     if(!size){setLastError(ErrorInvalidParameter);return nullptr;}
     auto section=std::make_shared<Section>();
     section->size=up(size,Granularity);section->protect=protect;
+    sectionBytes.fetch_add(section->size);
 #if defined(__linux__)
     section->fd=int(syscall(319,"azimuth-section",0));   // memfd_create
     if(section->fd<0||ftruncate(section->fd,off_t(section->size))!=0){setLastError(ErrorNotEnoughMemory);return nullptr;}
@@ -909,6 +913,16 @@ std::vector<std::string> azimuth::win32::memorySlowEvents(){
     return lines;
 }
 
+// The memory report (title 1.57): direct memory behind committed
+// VirtualAlloc blocks, code blocks moved to flexible memory, and sections.
+void azimuth::win32::virtualMemoryUse(uint64_t& committedDirect,uint64_t& executableFlexible,uint64_t& sections) {
+#if !defined(__linux__)
+    {std::lock_guard<std::mutex> guard(lock);committedDirect=uint64_t(backing.size())*Block;executableFlexible=uint64_t(flexibleBlocks.size())*Block;}
+#else
+    committedDirect=executableFlexible=0;   // Linux commits are plain mmap
+#endif
+    sections=sectionBytes.load();
+}
 std::string azimuth::win32::directReleaseReport(){
     return "Liberacao direta: "+std::to_string(directUnmapCalls.exchange(0))+" unmap, "+std::to_string(directReleaseCalls.exchange(0))+
         " release, "+std::to_string(directReserveCalls.exchange(0))+" reservas, "+std::to_string(directReleasedBytes.exchange(0))+
