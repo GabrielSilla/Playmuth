@@ -11,7 +11,7 @@
 ### 1. Separe o que você precisa
 
 - PS5 com suporte a homebrew e um jeito de registrar aplicativos em pasta (ShadowMountPlus, por exemplo).
-- Sua cópia do **Azimuth** (versão 1.0.2 ou 0.9.7: o Playmuth confere o `azimuth.exe` por SHA-256) com a pasta `data`, e os arquivos do jogo configurados no `azimuth.ini` do próprio Azimuth.
+- Sua cópia do **Azimuth** (1.0.4, 1.0.2 ou 0.9.7: o Playmuth confere o `azimuth.exe` por SHA-256), configurada primeiro no PC, com usuário criado e a pasta do jogo selecionada. O suporte inicial ao **1.0.4 exige o Playmuth 1.54** e ainda aguarda validação no PS5.
 - Só para o Azimuth 0.9.7: as fontes **Arial** (`arial.ttf` e `arialbd.ttf`) da sua instalação do Windows, usadas pelo launcher dele. O 1.0.2 usa as fontes que já vêm com ele.
 
 ### 2. Baixe e instale o Playmuth
@@ -23,20 +23,28 @@ Baixe o arquivo **`Playmuth-<versão>.zip`** da versão mais recente em **[Relea
 3. Mantenha a permissão de execução do `eboot.bin`, do `sce_module/libc.prx` e do `radv/libvulkan.prx`.
 4. Registre o aplicativo pelo seu gerenciador de homebrew.
 
-### 3. Copie e configure o Azimuth e o jogo
+### 3. Configure o Azimuth no PC antes de copiar
 
-Copie a pasta completa da sua versão do Azimuth para o **SSD interno**, em `/data/PC/FH2`. Os arquivos principais devem ficar assim:
+**É necessário fazer a configuração inicial no PC antes de enviar os arquivos para o PS5.**
+
+1. No PC, coloque o `azimuth.exe`, a pasta `data` e a pasta do jogo dentro de uma mesma pasta, como `FH2`.
+2. Abra o `azimuth.exe` no PC e crie seu usuário no launcher.
+3. Aponte o Azimuth para a pasta do jogo e conclua a configuração inicial.
+4. Feche o Azimuth para que as configurações sejam salvas.
+5. Copie **a pasta inteira, incluindo o jogo, a pasta `data` e todas as configurações geradas**, para o SSD interno do PS5, em `/data/PC/FH2`.
+
+No PS5, a estrutura deve ser semelhante a esta (o nome da pasta do jogo pode variar):
 
 ```text
 /data/PC/FH2/
 ├── azimuth.exe
-├── azimuth.ini
-└── data/
+├── data/
+└── Anthem_1.0.0.64_x64__8wekyb3d8bbwe/
 ```
 
-Use a pasta `data` que acompanha a mesma versão do `azimuth.exe`; não misture os arquivos do Azimuth 0.9.7 com os do 1.0.2.
+Use a pasta `data` que acompanha a mesma versão do `azimuth.exe`; não misture os arquivos das versões 0.9.7, 1.0.2 e 1.0.4.
 
-No `azimuth.ini`, configure o caminho dos seus arquivos de jogo usando os caminhos que o Azimuth enxerga:
+Mantenha a estrutura de pastas usada no PC. Se o caminho do jogo salvo no `azimuth.ini` for absoluto, ajuste-o para o caminho correspondente no PS5, usando o mapeamento abaixo:
 
 | Caminho no PS5 | Caminho dentro do Azimuth |
 |---|---|
@@ -49,7 +57,7 @@ O pendrive também funciona em `/mnt/usbN/PC/FH2`, mas é lento demais para o jo
 
 Copie `arial.ttf` e `arialbd.ttf` da sua instalação do Windows para `/data/azimuth-ps5/fonts/` no PS5. Confira se a extensão dos arquivos é mesmo `.ttf`.
 
-**No Azimuth 1.0.2, pule esta etapa:** ele usa as fontes da própria pasta `data`.
+**No Azimuth 1.0.2 ou 1.0.4, pule esta etapa:** eles usam as fontes da própria pasta `data`.
 
 ### 5. Abra e jogue
 
@@ -92,8 +100,9 @@ GPL-3.0-or-later. O aplicativo inclui componentes de terceiros: PS5 Native App B
 **Install:**
 
 1. Copy the `FAKE78002` folder from the release zip to `/data/homebrew/FAKE78002` and register it with your homebrew manager.
-2. Put your Azimuth 1.0.2 (or 0.9.7) folder at `/data/PC/FH2`, so the executable is at `/data/PC/FH2/azimuth.exe`.
-3. Azimuth 0.9.7 only: put `arial.ttf` and `arialbd.ttf` in `/data/azimuth-ps5/fonts/`.
-4. Launch **Playmuth**.
+2. **Set up Azimuth 1.0.4, 1.0.2 or 0.9.7 on your PC first:** launch it, create your user, select the game folder and close Azimuth to save the settings. Keep `azimuth.exe`, `data` and the game folder together. Initial 1.0.4 support requires Playmuth 1.54 and is pending PS5 validation.
+3. Copy that **entire folder**, including the game and generated settings, to `/data/PC/FH2`, so the executable is at `/data/PC/FH2/azimuth.exe`. If the saved game path is absolute, adjust it for the PS5: `/data/PC/FH2` maps to `E:\PC\FH2`.
+4. Azimuth 0.9.7 only: put `arial.ttf` and `arialbd.ttf` in `/data/azimuth-ps5/fonts/`.
+5. Launch **Playmuth**.
 
 Logs are written to `/data/azimuth-ps5/`. License: GPL-3.0-or-later. The full source code is in this repository and attached to every release; build notes in `title/README.md`.

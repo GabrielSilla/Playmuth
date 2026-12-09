@@ -638,6 +638,8 @@ std::string baseName(std::string name) {
     if(name.rfind("api-ms-win-core-",0)==0)name="kernel32";
     // The Universal CRT's API sets (FFmpeg's DLLs) are served by msvcrt's functions.
     if(name.rfind("api-ms-win-crt-",0)==0)name="msvcrt";
+    // And the Universal CRT's own DLL (Forza Horizon 3 loads it by name).
+    if(name=="ucrtbase")name="msvcrt";
     // Library names that are not C identifiers (vulkan-1) are listed with '_'.
     for(auto& c:name)if(c=='-')c='_';
     return name;
@@ -698,6 +700,20 @@ extern "C" uint32_t win_GetModuleFileNameA(void* module,char* path,uint32_t size
     if(got<size)path[got]=0;
     return got;
 }
+// The ordinals the game asks for in place of names: Winsock's, fixed since
+// Windows Sockets 1.1 (Forza Horizon 3, title 1.55).
+static const char* ordinalName(const std::string& library,uint16_t ordinal) {
+    static const struct {uint16_t ordinal;const char* name;} winsock[]={
+        {1,"accept"},{2,"bind"},{3,"closesocket"},{4,"connect"},{6,"getsockname"},{7,"getsockopt"},
+        {8,"htonl"},{9,"htons"},{10,"ioctlsocket"},{11,"inet_addr"},{12,"inet_ntoa"},{13,"listen"},
+        {14,"ntohl"},{15,"ntohs"},{16,"recv"},{17,"recvfrom"},{18,"select"},{19,"send"},{20,"sendto"},
+        {21,"setsockopt"},{22,"shutdown"},{23,"socket"},{51,"gethostbyaddr"},{52,"gethostbyname"},
+        {57,"gethostname"},{111,"WSAGetLastError"},{112,"WSASetLastError"},{115,"WSAStartup"},
+        {116,"WSACleanup"},{151,"__WSAFDIsSet"}};
+    if(lower(library)!="ws2_32")return nullptr;
+    for(auto const& w:winsock)if(w.ordinal==ordinal)return w.name;
+    return nullptr;
+}
 extern "C" void* win_GetProcAddress(void* module,const char* name) {
     if(moduleContaining(reinterpret_cast<uint64_t>(module))) {
         if(auto address=moduleExport(reinterpret_cast<uint64_t>(module),name))return address;
@@ -707,8 +723,15 @@ extern "C" void* win_GetProcAddress(void* module,const char* name) {
     }
     auto library=static_cast<Library*>(module);bool ours=false;
     for(auto& l:libraries())if(&l==library)ours=true;
-    if(!ours||reinterpret_cast<uintptr_t>(name)<0x10000) {
-        log("GetProcAddress em modulo ou ordinal nao suportado");
+    if(ours&&reinterpret_cast<uintptr_t>(name)<0x10000) {
+        if(auto named=ordinalName(library->name,uint16_t(reinterpret_cast<uintptr_t>(name))))name=named;
+        else {
+            log("GetProcAddress: "+library->name+"!#"+std::to_string(reinterpret_cast<uintptr_t>(name))+" (ordinal sem nome conhecido)");
+            setLastError(ErrorProcNotFound);return nullptr;
+        }
+    }
+    if(!ours) {
+        log("GetProcAddress em modulo nao suportado");
         setLastError(ErrorProcNotFound);return nullptr;
     }
     for(auto e=guestExports;e->name;++e)if(e->library==library->name&&std::strcmp(e->name,name)==0)return const_cast<void*>(e->address);

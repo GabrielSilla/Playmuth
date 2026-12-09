@@ -53,6 +53,15 @@ int main() {
         int64_t at=-1;positions&=win_SetFilePointerEx(handles[i],0,&at,1)&&at==8;
     }
     check(positions,"cada handle mantém a própria posição depois de reaberto");
+    {
+        uint8_t info[52]={};int64_t creation=0,access=0,write=0,expected[3]={};
+        bool ok=win_GetFileInformationByHandle(handles[0],info)&&win_GetFileTime(handles[0],&creation,&access,&write);
+        std::memcpy(expected,info+4,24);
+        check(ok&&creation==expected[0]&&access==expected[1]&&write==expected[2],"GetFileTime retorna datas reais mesmo depois da expulsao do descritor do cache");
+        check(win_GetFileTime(handles[0],nullptr,nullptr,&write)&&write==expected[2]&&win_GetFileTime(handles[0],nullptr,nullptr,nullptr),"GetFileTime aceita saidas opcionais");
+        win_SetLastError(0);
+        check(!win_GetFileTime(reinterpret_cast<void*>(-1),&creation,nullptr,nullptr)&&win_GetLastError()==6,"GetFileTime recusa handle invalido");
+    }
     int64_t size=0;
     check(win_SetFilePointerEx(handles[5],-4,nullptr,2)&&win_SetEndOfFile(handles[5])&&win_GetFileSizeEx(handles[5],&size)&&size==12,"SetEndOfFile na posição do handle");
     auto again=win_CreateFileW(w(guest(9)),0x80000000,3,nullptr,3,0,nullptr);

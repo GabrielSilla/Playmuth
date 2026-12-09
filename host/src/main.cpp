@@ -17,6 +17,7 @@
 #include "gfx/VideoOut.h"
 #include "gpu/D3d12Check.h"
 #include "gpu/Dxgi.h"
+#include "gpu/Radv.h"
 #include "guest_abi.h"
 #include "win32/Win32.h"
 #include "win32/VectoredExceptions.h"
@@ -112,14 +113,15 @@ template<class T>T get(const Bytes& b,size_t at) {
 struct EngineProfile {const char* version;const char* hash;size_t bytes;uint32_t imageSize,entry,loadConfig;};
 constexpr EngineProfile EngineProfiles[]={
     {"0.9.7","5d3ce30b440dab2604fe42ff7cd129394f0b98418e22b2a44270f548199bc6a9",3087872,3481600,0x1dc6ec,0x26d640},
-    {"1.0.2","42527964f48c90a537f2414200b8598ab9a6f92919bfbe046dbecccb36e7c597",9715712,10153984,0x71675c,0x832e70}
+    {"1.0.2","42527964f48c90a537f2414200b8598ab9a6f92919bfbe046dbecccb36e7c597",9715712,10153984,0x71675c,0x832e70},
+    {"1.0.4","56d2c9cb6ccf3ae1836dee9676b64285f3a247efa2d12cf02c6c742696b3b092",8613376,9052160,0x5f6afc,0x726290}
 };
 const EngineProfile& validateProfile(const PeImage& p) {
     auto hash=sha256(p.bytes().data(),p.bytes().size());std::string digest;char pair[3];
     for(auto byte:hash){std::snprintf(pair,sizeof pair,"%02x",byte);digest+=pair;}
     const EngineProfile* selected=nullptr;
     for(auto& profile:EngineProfiles)if(digest==profile.hash&&p.bytes().size()==profile.bytes)selected=&profile;
-    if(!selected)throw std::runtime_error("Motor Azimuth sem perfil validado; SHA-256="+digest+"; suportados: 0.9.7 e 1.0.2");
+    if(!selected)throw std::runtime_error("Motor Azimuth sem perfil validado; SHA-256="+digest+"; suportados: 0.9.7, 1.0.2 e 1.0.4");
     if(p.imageBase!=0x140000000||p.imageSize!=selected->imageSize||p.entryPoint!=selected->entry||p.directories[10].rva!=selected->loadConfig||p.directories[10].size!=0x140)
         throw std::runtime_error("Layout diferente do perfil Azimuth "+std::string(selected->version));
     auto b=p.mappedBytes(p.imageBase);auto d=p.directories[10];
@@ -193,6 +195,7 @@ std::string libraryName(std::string name) {
     for(auto& c:name)if(c>='A'&&c<='Z')c=char(c-'A'+'a');
     if(name.size()>4&&name.compare(name.size()-4,4,".dll")==0)name.resize(name.size()-4);
     if(name.rfind("api-ms-win-core-",0)==0)name="kernel32";
+    if(name.rfind("api-ms-win-crt-",0)==0||name=="ucrtbase")name="msvcrt";
     for(auto& c:name)if(c=='-')c='_';   // vulkan-1 is listed as vulkan_1
     return name;
 }
@@ -282,6 +285,57 @@ void* guestMain(void*) {
 
 using namespace azimuth;
 
+namespace {
+// Where the console's direct memory goes (title 1.57: Forza Horizon 3 ran out
+// of its 12 GiB after ten minutes and nothing said whose memory it was). The
+// host heap by state, the engine's VirtualAlloc commits, sections, the GPU's
+// device memory, and what none of them accounts for (the driver's own
+// allocations, the kernel's).
+std::string memoryReport() {
+    auto mib=[](uint64_t bytes){return std::to_string(bytes>>20);};
+    auto heap=heapStats();
+    uint64_t committed=0,flexibleCode=0,sections=0;
+    win32::virtualMemoryUse(committed,flexibleCode,sections);
+    auto device=gpu::vulkanMemoryStats();
+    bool complete=true;
+    uint64_t used=directMemoryUsed(&complete);
+    constexpr uint64_t Chunk=64ull<<20,Guard=64ull<<10;
+    uint64_t usable=heap.arenaChunks-heap.arenaChunks/Chunk*Guard;
+    uint64_t taken=heap.arenaLive+heap.arenaQuarantine+heap.arenaFree+heap.arenaAbandoned;
+    uint64_t untouched=usable>taken?usable-taken:0;
+    std::string freeClasses;
+    for(unsigned k=0;k<4;++k)if(heap.freeClassBytes[k])
+        freeClasses+=(freeClasses.empty()?"":", ")+std::to_string(heap.freeClassSize[k]>>10)+" KiB: "+mib(heap.freeClassBytes[k])+" MiB";
+    std::string liveClasses;
+    for(unsigned k=0;k<4;++k)if(heap.liveClassBytes[k])
+        liveClasses+=(liveClasses.empty()?"":", ")+std::to_string(heap.liveClassSize[k]>>10)+" KiB: "+mib(heap.liveClassBytes[k])+" MiB";
+    std::string types;
+    for(unsigned t=0;t<32;++t)if(device.typeBytes[t]>=(1u<<20))types+=(types.empty()?"":", ")+std::string("tipo ")+std::to_string(t)+" "+mib(device.typeBytes[t])+" MiB";
+    uint64_t heapTotal=heap.arenaChunks+heap.largeBytes-heap.arenaReleased+heap.reserveBytes;   // what it holds of direct memory
+    uint64_t known=heapTotal+committed+sections+device.liveBytes;
+    std::string line="Memoria por origem: direta em uso "+mib(used)+" MiB"+(complete?"":" (contagem parcial)")+
+                     ", maior trecho livre "+mib(directMemoryFree())+" MiB";
+    line+=" | heap do host "+mib(heapTotal)+" MiB: arenas "+mib(heap.arenaChunks)+" MiB (vivos "+mib(heap.arenaLive)+(liveClasses.empty()?"":" ["+liveClasses+"]")+
+          ", pedidos pelos chamadores "+mib(heap.arenaRequested)+", quarentena "+mib(heap.arenaQuarantine)+
+          ", livres nas listas "+mib(heap.arenaFree)+(freeClasses.empty()?"":" ["+freeClasses+"]")+
+          " dos quais devolvidos ao sistema "+mib(heap.arenaReleased)+" em "+std::to_string(heap.releasedBlocks)+" blocos"+
+          ", sobras de fim de arena "+mib(heap.arenaAbandoned)+", ainda nao usados "+mib(untouched)+
+          "), blocos grandes "+mib(heap.largeBytes)+" MiB em "+std::to_string(heap.largeCount)+
+          "; reserva de paginas "+mib(heap.reserveBytes)+" MiB (reusadas "+mib(heap.reserveReused)+", guardadas "+mib(heap.reserveKept)+
+          ", pedidas ao kernel "+mib(heap.kernelPages)+" MiB)"+
+          "; reusos com recommit "+std::to_string(heap.recommits)+", tomados de outros shards "+std::to_string(heap.stolenBlocks)+" blocos e "+
+          std::to_string(heap.stolenSpace)+" espacos"+(heap.piecedChunks?", arenas em pedacos "+std::to_string(heap.piecedChunks):"")+
+          (heap.releaseFailures||heap.recommitFailures?", falhas de devolucao "+std::to_string(heap.releaseFailures)+" e de recommit "+std::to_string(heap.recommitFailures):"");
+    line+=" | VirtualAlloc "+mib(committed)+" MiB (codigo em memoria flexivel "+mib(flexibleCode)+" MiB), secoes "+mib(sections)+" MiB";
+    line+=" | GPU "+mib(device.liveBytes)+" MiB em "+std::to_string(device.liveCount)+" alocacoes (pico "+mib(device.peakBytes)+
+          ", maior "+mib(device.largestLive)+", +"+mib(device.allocatedSince)+"/-"+mib(device.freedSince)+" MiB desde o ultimo relatorio"+
+          (types.empty()?"":"; "+types)+(device.failures?", falhas "+std::to_string(device.failures)+", ultima de "+std::to_string(device.lastFailedSize>>10)+" KiB":"")+")";
+    if(used&&complete)line+=" | nao explicado "+(used>=known?mib(used-known):"-"+mib(known-used))+" MiB";
+    if(heap.corruptions)line+=" | avisos do alocador "+std::to_string(heap.corruptions);
+    return line;
+}
+}
+
 namespace azimuth::win32 {
 void log(const std::string& text){note(text);}
 void stopGuest(const std::string& reason){StopInfo info;info.reason=reason;stopRun(std::move(info));}
@@ -294,7 +348,7 @@ int main(int argc,char** argv) {
     reportFile=std::fopen((platform::reportDir()+"/host.txt").c_str(),"w");
     run.d3d12=argc>1&&!std::strcmp(argv[1],"--d3d12");
     note(std::string("Azimuth_PS5 host 0.8 (")+platform::name()+"), fase 3: "+
-         (run.d3d12?"verificacao D3D12 (vkd3d-proton carregado pelo host), sem o motor":"motor original 0.9.7"));
+         (run.d3d12?"verificacao D3D12 (vkd3d-proton carregado pelo host), sem o motor":"motor original (perfil por SHA-256)"));
     installFaultHandlers(reportFile?fileno(reportFile):-1);
     // The descriptor limit, raised to the most allowed: the game keeps many
     // files open, and the loader found none left for FFmpeg (title 1.04, EMFILE).
@@ -429,6 +483,7 @@ int main(int argc,char** argv) {
                         note(win32::repeatedAudioReport());
                         note(win32::handleContentionReport());
                         note(win32::directReleaseReport());
+                        note(memoryReport());
                         for(auto& event:win32::memorySlowEvents())note(event);
                     }
                     note("Estado do motor ("+std::to_string(dump)+"): ultimas chamadas por thread:"+recentHostCallsAllThreads(24));
@@ -456,6 +511,7 @@ int main(int argc,char** argv) {
                 summary="Azimuth_PS5: motor parou em "+name;
             }else if(stop.stopped) {
                 note("Motor parado pelo host na thread "+std::to_string(stop.threadId)+": "+stop.reason);
+                note(memoryReport());
                 if(auto fibers=win32::describeFibers();!fibers.empty())note("Fibras na parada:"+fibers);
                 std::string trace;
                 for(size_t n=0;n<stop.trace.size();++n)trace+=(n?" ":"")+describe(stop.trace[n]);

@@ -213,3 +213,12 @@ build/linux/direct-memory-release-test: tests/DirectMemoryReleaseTest.cpp src/wi
 test-direct-memory-release: build/linux/direct-memory-release-test
 	./build/linux/direct-memory-release-test
 .PHONY: test-direct-memory-release
+
+# The Universal CRT, WinRT strings and Winsock of Forza Horizon 3 (title 1.55)
+build/linux/ucrt-test: tests/UcrtTest.cpp $(filter-out src/main.cpp,$(SOURCES)) $(HEADERS) $(ABI_LINUX)
+	mkdir -p build/linux
+	c++ $(CXXFLAGS) -o $@ tests/UcrtTest.cpp $(filter-out src/main.cpp,$(SOURCES)) $(ABI_LINUX) -lpthread -ldl
+
+test-ucrt: build/linux/ucrt-test
+	./build/linux/ucrt-test
+.PHONY: test-ucrt

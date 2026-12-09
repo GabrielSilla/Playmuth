@@ -156,10 +156,16 @@ extern "C" int32_t win_RtlGetVersion(void* info) {
     if(!info)return int32_t(0xC000000D);
     return win_GetVersionExW(info)?0:int32_t(0xC000000D);
 }
-// COM streams: not offered; the caller gets the failure instead of the engine stopping.
-extern "C" int32_t win_CreateStreamOnHGlobal(void*,int32_t,void** stream) {
-    if(stream)*stream=nullptr;
-    once("CreateStreamOnHGlobal ainda sem implementacao (E_NOTIMPL)");return int32_t(0x80004001);
+// CreateStreamOnHGlobal with no HGLOBAL: a stream of its own memory, the
+// host's IStream (Wic.cpp; title 1.59: the engine encodes a JPEG into one when
+// Forza Horizon 3 saves a modified car, and the game waited on "Saving"
+// forever without it). The host has no GlobalAlloc, so a given HGLOBAL is refused.
+extern "C" int32_t wicCreateMemoryStream(void** stream);
+extern "C" int32_t win_CreateStreamOnHGlobal(void* global,int32_t,void** stream) {
+    if(!stream)return int32_t(0x80070057);
+    *stream=nullptr;
+    if(global){once("CreateStreamOnHGlobal com um HGLOBAL dado ainda sem implementacao (E_INVALIDARG)");return int32_t(0x80070057);}
+    return wicCreateMemoryStream(stream);
 }
 extern "C" int32_t win_CoMarshalInterThreadInterfaceInStream(const void*,void*,void** stream) {
     if(stream)*stream=nullptr;

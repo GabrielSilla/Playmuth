@@ -1,5 +1,245 @@
 # Histórico de alterações — Azimuth_PS5
 
+## 09/12/2026 — título 1.62: overlay menor
+
+O painel de FPS e memória da 1.61 ficou grande demais na tela.
+- **Tamanho:** a escala da fonte caiu pela metade. Agora é 3 em 2160 linhas (painel de 333×63 px, antes 666×126) e 2 em 1080.
+- **Margem:** a distância até a borda caiu de 1/40 para 1/80 da altura.
+
+Build PS5 aprovado. Pacote `title/dist/Playmuth-1.62.zip`, contentVersion `01.000.162`.
+
+## 09/12/2026 — título 1.61: overlay de FPS e memória
+
+Um painel no canto inferior direito da tela mostra os quadros por segundo e a memória direta em uso, em relação ao total do console (`FPS 60.0` / `MEM 9.81/12.00 GB`).
+- **Cores:** o FPS fica verde a partir de 55, amarelo a partir de 30 e vermelho abaixo disso. A memória fica amarela a menos de 2 GB do limite e vermelha a menos de 0,75 GB.
+- **Fonte:** é uma fonte de pixels 5×7 embutida no host. O tamanho acompanha a resolução: escala 6 em 2160 linhas, 3 em 1080.
+
+**Como funciona** (`vulkan_abi.c`, `Vulkan.cpp`).
+- Os adaptadores de `vkCreateDevice`, `vkGetDeviceQueue`/`vkGetDeviceQueue2`, `vkCreateSwapchainKHR`, `vkDestroySwapchainKHR` e `vkQueuePresentKHR` são do host e usam os mesmos slots do driver.
+- O swap chain é criado também com `VK_IMAGE_USAGE_TRANSFER_DST_BIT`. Se o driver recusar, ele é criado como pedido, sem overlay.
+- A cada present, um command buffer por imagem do swap chain espera os semáforos do present, passa a imagem para `TRANSFER_DST`, copia o painel de um buffer mapeado e devolve a imagem a `PRESENT_SRC`. Ele sinaliza um semáforo próprio, que o present passa a esperar no lugar dos originais.
+- O painel só é redesenhado quando o texto muda. O FPS é medido no present, em janelas de pelo menos 0,5 s.
+- A memória vem de uma thread própria que roda a cada 1 s, porque percorrer os trechos de memória direta é lento demais para fazer no present.
+- Formatos aceitos: B8G8R8A8 e R8G8B8A8 (UNORM e sRGB), A2B10G10R10 e A2R10G10B10. Em outro formato, ou se faltar um comando do driver, o overlay se desliga e o log diz por quê.
+
+**Validação.**
+- O host Linux compila.
+- `make test-vulkan`: as 61 verificações continuam passando. O dispositivo do teste não tem swap chain, e o overlay se desliga como esperado, faltando só `vkGetSwapchainImagesKHR`.
+- Build PS5 aprovado. Pacote `title/dist/Playmuth-1.61.zip`, contentVersion `01.000.161`.
+- Ainda não foi testado no console.
+
+## 09/12/2026 — título 1.60: reserva de páginas contra a fragmentação, contador de memória direta e PNG comprimido
+
+**O que motivou** (`console-reports/2026-12-09-fh3-1.58`, PID 106, e `console-reports/2026-12-09-fh3-1.59-save`, PID 108).
+- **Fragmentação:** com a 1.58, o uso total do Forza Horizon 3 estabilizou em ~9,8 GB, mas o maior trecho livre de memória direta caiu de 1920 MiB (4 min) para 562 MiB (26 min). Cada página devolvida pelo heap voltava ao kernel, e cada recommit pedia páginas novas onde houvesse espaço: foram 117 mil recommits em 4 minutos, espalhando pedaços pequenos pela memória.
+- **Contador errado:** o campo "direta em uso" do relatório contava a menos (8,3 GB contra 9,5 GB das partes conhecidas). A função que soma a memória em uso percorria no máximo 8192 trechos, e os pedaços criados pelos recommits passaram desse limite.
+- **PNG grande:** na 1.59, o motor codifica duas imagens PNG a cada save de carro (816×459 e 224×126). O PNG do host não era comprimido, então a imagem maior ocupava 1,5 MB.
+
+**Mudanças.**
+- **Reserva de páginas** (`HostHeap.cpp`, só no console).
+  - As páginas que o heap devolve ficam guardadas, com a memória direta delas, até 256 MiB. Os recommits tiram dessa reserva antes de pedir memória ao kernel.
+  - Só o que passa do limite volta ao kernel.
+  - A reserva é uma lista fixa de trechos físicos, porque o alocador não pode usar a si mesmo enquanto segura a trava. Trechos vizinhos são unidos.
+  - O relatório mostra o tamanho da reserva e quanto foi reusado, guardado e pedido ao kernel. O total do heap passa a incluir a reserva.
+- **"Direta em uso"** agora percorre até 131072 trechos e avisa "(contagem parcial)" quando para no limite; nesse caso o campo "não explicado" é omitido. A linha também mostra o maior trecho livre.
+- **PNG comprimido** (`Wic.cpp`).
+  - Cada linha usa o filtro PNG de menor soma absoluta (None, Sub, Up, Average ou Paeth), como faz a libpng.
+  - A compressão é deflate com LZ77 (janela de 32 KiB, cadeias de até 48 candidatos) e os códigos Huffman fixos.
+
+**Validação.**
+- `make test-wic`: o PNG de teste de 67×45 caiu de 12114 para 262 bytes. Uma imagem de 816×459 com ruído ficou com 407705 bytes, contra ~1,5 MB sem compressão. As duas voltam sem nenhuma perda pelo decodificador, e o JPEG e o BMP continuam passando.
+- A reserva de páginas só existe no console, e o build PS5 a compila. Ela ainda não foi validada em execução.
+- O host Linux compila, e os testes de UCRT, memória, threads, arquivos e Vulkan continuam passando.
+- Build PS5 aprovado. Pacote `title/dist/Playmuth-1.60.zip`, contentVersion `01.000.160`.
+
+## 09/12/2026 — título 1.59: o save depois de modificar o carro não trava mais em "Saving"
+
+**Problema** (`console-reports/2026-12-09-fh3-1.58`, PID 106, e `console-reports/2026-12-09-fh3-1.58-saving`, PID 107). No Forza Horizon 3, toda vez que o jogador modifica o carro (pintura, peças) e sai da modificação, o jogo fica para sempre em "Saving".
+- Os arquivos do save são gravados completos. A revisão do perfil e o contêiner novo `BaseLivery_2431_…` saem com `commit`, e o `C_livery` é válido.
+- Nas duas execuções, 4 a 5 s depois desse save, o host registra uma única vez `CreateStreamOnHGlobal ainda sem implementacao (E_NOTIMPL)`. Na 1.57, sem modificação de carro, essa chamada nunca aconteceu.
+- Quem importa `CreateStreamOnHGlobal` é o próprio motor (`azimuth.exe`, ole32). Pelas strings do motor ("the JPEG's quality", "ImageQuality", "a bitmap", "the conversion to the encoder's format", "the encoder's commit"), ele codifica uma imagem JPEG com WIC num stream de memória. Com o stream recusado, essa etapa nunca termina, e o jogo espera para sempre.
+- Também não havia, no WIC do host, o codificador (`CreateEncoder` era E_NOTIMPL) nem a escrita em streams (`IStream::Write`).
+
+**Mudanças.**
+- **`CreateStreamOnHGlobal(NULL, …)`** (`Misc.cpp`) agora devolve um `IStream` do host com memória própria, que cresce conforme é gravado. Ele tem `Write`, `SetSize`, `CopyTo`, `Commit`, `Revert` e `Clone`, além de `Read`, `Seek` e `Stat`. Um `HGLOBAL` informado continua recusado, porque o host não tem `GlobalAlloc`; o motor não o usa.
+- **WIC** (`Wic.cpp`, `wic_abi.c`):
+  - `IWICImagingFactory::CreateEncoder` para JPEG, PNG e BMP, com `IWICBitmapEncoder`, `IWICBitmapFrameEncode` e `IPropertyBag2`. A opção `ImageQuality` é respeitada.
+  - Os dados chegam por `WritePixels` ou `WriteSource`; `WriteSource` aceita fontes do host ou do jogo (lidas pelo `CopyPixels` delas).
+  - Formatos de entrada: 32bpp RGBA, BGRA (inclusive pré-multiplicados), BGR, RGB, e também 24bppBGR e 24bppRGB.
+  - Para JPEG, o `SetPixelFormat` aceita o formato pedido quando o host sabe lê-lo; caso contrário responde 24bppBGR.
+  - `CreateBitmapFromMemory` (um `IWICBitmap`) e o conversor de formato agora também geram 24bppBGR e 24bppRGB.
+  - Os codificadores são do próprio host: JPEG baseline 4:4:4 com as tabelas padrão, PNG com deflate sem compressão e BMP de 32 bits.
+  - As primeiras 20 imagens codificadas são registradas no log, com tamanho, formato e bytes.
+
+**Validação.**
+- `make test-wic`: 5 verificações novas passaram.
+  - Um JPEG 67×45 é gravado num stream de `CreateStreamOnHGlobal` com `ImageQuality` 0,95, lido de volta por `Stat`, `Seek` e `Read` e decodificado, com diferença média de 0,52 por canal.
+  - O mesmo vale pelo caminho `CreateBitmapFromMemory` → conversor 24bppBGR → `WriteSource`.
+  - PNG e BMP voltam sem nenhuma perda.
+- O host Linux compila e os outros testes continuam passando.
+- Build PS5 aprovado. Pacote `title/dist/Playmuth-1.59.zip`, contentVersion `01.000.159`.
+
+**Ainda em aberto.** As mudanças de memória contra a fragmentação (maior trecho livre chegando a 562 MiB aos 26 min) e a correção do contador "direta em uso" ficam para depois do teste deste save.
+
+## 09/12/2026 — título 1.58: o alocador do host devolve memória livre e busca blocos em outros shards
+
+**O que o relatório do 1.57 mostrou** (`console-reports/2026-12-09-fh3-1.57-memoria`, PID 166, 4K sem MSAA, gráficos *high*). Aos 481 s havia 11900 de 12288 MiB de memória direta em uso:
+
+| Origem | MiB |
+|---|---|
+| GPU | 3781 (parada desde ~370 s) |
+| VirtualAlloc | 2471 |
+| Heap do host | 5244 |
+| ├ vivos | 2142 |
+| ├ **livres nas listas** | **2294** (320 KiB: 690, 768 KiB: 375, 160 KiB: 259, 512 KiB: 213) |
+| ├ ainda não usados | 264 |
+| └ blocos grandes | 508 |
+| Não explicado | 403 |
+
+O heap guardava mais memória livre do que viva. Essa memória estava em blocos de 160 a 768 KiB, que vêm das arenas e nunca voltavam ao sistema. Além disso, um bloco livre só servia à mesma classe **no mesmo shard**. O jogo pede esses tamanhos em rajadas (mais de 4 GB no pico), e as 2777 threads do pool caem em qualquer um dos 16 shards. Um shard sem sobras abria uma arena nova enquanto os outros guardavam blocos livres da mesma classe, o que explica a arena nova a cada 53 s das execuções anteriores. O relatório também contou 19 mil liberações duplas, quase todas no carregamento.
+
+**Mudanças (`HostHeap.cpp`):**
+- **Busca nos outros shards.** Sem bloco livre nem espaço no próprio shard, o alocador procura primeiro um bloco livre da mesma classe nos outros 15 shards, depois espaço não usado neles, e só então abre uma arena nova. Ele segura uma trava de shard por vez.
+- **Blocos livres de 64 KiB ou mais devolvem suas páginas.**
+  - Quando um desses blocos sai da quarentena, as páginas inteiras do seu interior são liberadas (`sceKernelMunmap` + `sceKernelReleaseDirectMemory`, e os endereços são reservados de novo).
+  - A página com o cabeçalho e os ponteiros da lista continua mapeada, então uma liberação dupla ainda é detectada e recusada.
+  - Quando o bloco é dado de novo, o interior recebe memória direta nova, de uma vez ou em pedaços. Se não houver memória, o bloco volta à lista e o pedido falha.
+  - O alocador guarda, por arena, o endereço físico de cada página de 16 KiB.
+- **Arena em pedaços.** Se não houver um trecho livre de 64 MiB, comum depois que páginas devolvidas fragmentam o pool, a arena é montada com pedaços de memória direta num intervalo reservado. Antes, ela caía para a memória flexível de 448 MiB.
+- **Liberação dupla com chamadores.** As 20 primeiras agora registram quem chamou.
+- **Relatório.** A linha "Memoria por origem" ganhou: memória devolvida e em quantos blocos, reusos com recommit, blocos e espaços tomados de outros shards, arenas em pedaços e falhas. O total do heap já desconta o que foi devolvido.
+
+**Risco conhecido.** Uma escrita do motor num bloco de 64 KiB ou mais, depois de ele sair da quarentena, agora causa uma falha de acesso em vez de cair em memória ociosa. A quarentena continua a mesma: 4096 liberações por shard.
+
+**Validação.**
+- `make test-ucrt`: 69 verificações passaram. Entre as novas: blocos de 100 KiB devolvem e retomam as páginas; uma liberação dupla é recusada; 8 threads fazem 240 mil operações de 16 B a 900 KiB sem corrupção, com cerca de 3,2 mil blocos e 5,1 mil espaços tomados de outros shards e 24,7 mil recommits.
+- O host Linux compila, e os testes de Vulkan, memória, arquivos, threads, exceções, write watch, GDI, WIC e handles continuam passando.
+- Build PS5 aprovado. Pacote `title/dist/Playmuth-1.58.zip`, contentVersion `01.000.158`.
+
+## 09/12/2026 — título 1.57: relatório de memória por origem
+
+**Teste do 1.56 com o Forza Horizon 3** (`console-reports/2026-12-09-fh3-1.56-memoria`, PID 164): o jogo rodou e foi jogável por cerca de 9,8 min. Depois disso, o motor parou com "The PC ran out of memory" (`D3D12 resource ... 1048384x1x1 HRESULT=0x8007000e`), porque `vkAllocateMemory` devolveu `VK_ERROR_OUT_OF_DEVICE_MEMORY`.
+
+A memória direta do título é de 12288 MiB. Na parada, havia 11849 MiB em uso, e o maior trecho livre tinha 16 MiB. Cerca de 9 GB já estavam ocupados aos 98 s, divididos meio a meio entre o heap do host e "o resto". Depois disso o uso cresceu em degraus até esgotar. Um vazamento por thread foi descartado: o motor criou 2187 threads, 1797 delas do pool do host, e o crescimento não acompanha a criação. Análise completa em `ANALISE.md` da pasta.
+
+O log não dizia de quem era a memória. O 1.57 acrescenta, a cada 10 s e também na parada, uma linha **"Memoria por origem"** com:
+
+- **Direta em uso**: o total, pelo `sceKernelDirectMemoryQuery`.
+- **Heap do host** (`HostHeap.cpp`), separado por estado:
+  - arenas, com bytes vivos (tamanho de classe) e pedidos pelos chamadores;
+  - quarentena;
+  - livres nas listas, com as quatro classes que mais retêm;
+  - sobras de fim de arena (perdidas ao abrir um bloco novo de 64 MiB);
+  - ainda não usados;
+  - blocos grandes, com a quantidade.
+- **VirtualAlloc**: a memória direta por trás dos commits (`backing` de `Memory.cpp`), o código movido para memória flexível e as seções.
+- **GPU**: `vkAllocateMemory` menos `vkFreeMemory`.
+  - Contados por adaptadores próprios em `vulkan_abi.c`, que ficam no lugar dos gerados e usam os mesmos slots do driver.
+  - O relatório mostra a quantidade, o pico, a maior alocação, o que entrou e saiu desde o relatório anterior, os bytes por tipo de memória e as falhas.
+  - Cada falha também vira uma linha própria, com o tamanho, o tipo e a memória viva.
+- **Não explicado**: o total menos as partes conhecidas, ou seja, as alocações internas do driver e do kernel.
+
+**Teste com o 1.56 em 4K sem MSAA** (`console-reports/2026-12-09-fh3-1.56-4k-sem-msaa`, PID 165): a mesma parada, depois de cerca de 18 min de jogo.
+- O uso logo depois de carregar foi o mesmo da execução com MSAA, cerca de 9,2 GB.
+- Depois de 1100 s, a parte GPU + VirtualAlloc ficou parada em cerca de 5,7 GB.
+- Só o heap do host continuou crescendo, com uma arena nova de 64 MiB **a cada 53 s** (cerca de 1,2 MiB/s), como um metrônomo.
+- A mesma cadência aparece na execução com MSAA 4x a 30 fps, e não acompanha nem a taxa de quadros nem a criação de threads.
+
+Por isso, o 1.57 também registra quem pediu cada arena nova (a thread, a classe, o shard e os chamadores) e as quatro classes com mais bytes vivos.
+
+**Validação.**
+- `make test-ucrt`: 65 verificações passaram, incluindo as dos contadores do heap e da memória Vulkan.
+- `make test-vulkan`: 61 verificações passaram, com memória alocada e liberada no lavapipe pelos adaptadores contados.
+- Os testes de memória, arquivos, threads, exceções, write watch, GDI, WIC e handles continuam passando.
+- Build PS5 aprovado. Pacote `title/dist/Playmuth-1.57.zip`, contentVersion `01.000.157`.
+- Nenhuma mudança de comportamento: só contagem e log.
+
+## 09/12/2026 — título 1.56: o wrapper de arquivos do motor e as DLLs do Mount do FH3
+
+**Teste do 1.55 com o Forza Horizon 3** (`console-reports/2026-12-09-fh3-1.55`, PID 163):
+- O jogo abriu: a primeira tela foi apresentada, com o swap chain recriado e quadros a 20 FPS.
+- Cerca de 3 s depois, o próprio motor parou com `STOPPED The universal C runtime's export unavailable: __doserrno at azimuth+0x18a395`, seguido de `TerminateProcess` com código `0xe0424833`.
+- No host, a única busca que falhou antes disso foi `GetProcAddress: msvcrt!__doserrno`.
+- O klog mostra só o fechamento normal pelo menu, sem crash.
+
+**Causa.** O motor 1.0.4 envolve a família `fopen` do jogo, para redirecionar os caminhos de conteúdo. Esse wrapper pede à UCRT, por nome e na hora do uso, `_errno` (função em `azimuth+0x183a50`), `__doserrno` e `_wfopen_s` (função em `azimuth+0x183bd0`). Falhando qualquer um, ele para com a mensagem acima. Essas funções foram achadas no disassembly, partindo das referências à string da mensagem. O host não tinha `__doserrno` nem `_wfopen_s`.
+
+Também foram mapeados os imports das DLLs do jogo no `Mount`: `Microsoft.Xbox.Services`, `Microsoft.Xbox.GameChat`, `Microsoft.Xbox.Input.Wheel` e `commonEventLoggingLibrary_release`. Faltavam:
+- no ucrtbase: `_wtoi64` e `wcstoull`;
+- no combase: `WindowsIsStringEmpty`, `WindowsStringHasEmbeddedNull`, `RoTransformError`, `CoCreateInstanceEx` e `StringFromGUID2`, este também pedido ao ole32 no log.
+
+**O 1.56 implementa:**
+- **UCRT:** `__doserrno` (por thread), `_wfopen_s`, que guarda o erro do sistema em `__doserrno`, `_wtoi64` e `wcstoull`.
+- **combase:**
+  - `WindowsIsStringEmpty` e `WindowsStringHasEmbeddedNull`;
+  - `RoOriginateError`, `RoOriginateErrorW` e `RoTransformError`: registram no log e devolvem FALSE, sem guardar objeto de erro;
+  - `CoCreateInstanceEx`: `CoCreateInstance` mais `QueryInterface` para cada `MULTI_QI`;
+  - `StringFromGUID2`, no ole32 e no combase.
+
+Agora os imports de combase e ucrtbase das quatro DLLs do `Mount` e do executável resolvem todos no host.
+
+**Ficam em aberto:**
+- O `xg_x.dll` do FH3 importa do `msvcrt` dez funções que o host não tem: `printf`, `sprintf`, os métodos de `type_info`/`exception`, `_purecall` e `__CxxFrameHandler3`. O motor registrou as buscas e seguiu, então elas só param se forem chamadas.
+- No meio da parada apareceu `Alocador do host: bloco 6000b1f040 liberado duas vezes (thread 0)`, 31 ms depois do `__doserrno`. A origem ainda não foi identificada.
+
+**Validação.**
+- `make test-ucrt`: 62 verificações passaram, com as seis novas.
+- Imports de combase, ucrtbase, WS2_32, bcrypt, MF e MMDevAPI do executável e das DLLs do `Mount` conferidos: todos atendidos.
+- Build PS5 aprovado nas verificações de runtime/ELF/SELF. Pacote `title/dist/Playmuth-1.56.zip`, contentVersion `01.000.156`.
+- Execução no PS5 pendente.
+
+## 09/12/2026 — título 1.55: runtime do Visual C++ 2015+ e imports de desktop do Forza Horizon 3
+
+**Teste do 1.54 com o Forza Horizon 3** (`console-reports/2026-12-09-fh3-erro/teste-1314`, PID 161): o motor 1.0.4 carregou `vcruntime140`, `vcruntime140_1`, `msvcp140` e `concrt140` do `data\bin`. A parada veio no DllMain do `msvcp140`: `IMPORT SEM ADAPTACAO CHAMADO: msvcp140.dll -> api-ms-win-crt-runtime-l1-1-0.dll!_initterm_e`, chamado de `msvcp140+0x60490`. Não foi crash, e o klog não mostra nada anormal. O FH3 usa o runtime VC14, que importa a Universal CRT (`api-ms-win-crt-*`) servida pelo `msvcrt` do host. Faltavam dezenas de funções. Além disso, o motor tentava carregar o `ucrtbase.dll` do jogo, e o host respondia "nao disponivel no host".
+
+As importações que faltavam foram levantadas de três fontes: o log do host (DLLs já carregadas), o `concrt140.dll` e o executável do jogo (`forza_durango_release_final.exe`), analisados localmente sem entrar no repositório. O 1.55 implementa:
+
+- **Universal CRT (msvcrt do host), 141 funções.**
+  - Partida e fim: `_initterm_e`, `_cexit`, `exit`, `terminate`, `_seh_filter_*`, `_set_new_handler`/`_callnewh`, parâmetro inválido.
+  - Locale "C": `__pctype_func`, `_isctype_l`, `___lc_*`, `_create_locale`.
+  - Strings seguras `_s`, comparações sem caixa e `wcstok_s`.
+  - Conversões numéricas: `wcsto*`, `_itoa*`, `_*toa_s`, `_*tow_s`.
+  - Caminhos: `_splitpath`, `_makepath`.
+  - Matemática: as `*f`, `lgamma`, `_dclass`/`_fdclass` com os valores do Windows.
+  - Streams: `_fseeki64`, `_fsopen`, `fopen_s`, `_get_stream_buffer_pointers`, `_lock_file`.
+  - Família `__stdio_common_vs*printf_s` e `vswprintf`, respeitando a opção de especificadores largos legados (`%s` largo no printf largo). Também `vswscanf`.
+  - Arquivos por nome: `_wremove`, `_wrename`, `_wgetcwd`.
+  - Nomes de data/hora do msvcp140: `_Getdays`, `_Gettnames` no layout `__crt_lc_time_data`, `_Strftime`.
+- **`ucrtbase.dll` → msvcrt do host**: `LoadLibrary`, o binding de módulos e os imports do motor.
+- **KERNEL32**:
+  - `CreateFile2` e `CopyFile2`, que devolve HRESULT.
+  - `RtlUnwind`, uma entrada em assembly como a do `RtlUnwindEx`.
+  - `CreateHardLinkW` e `CreateSymbolicLinkW` falham com ERROR_NOT_SUPPORTED: as bibliotecas do console não têm `link`/`symlink`, e a `libc.a` do SDK puxaria syscalls diretos.
+- **combase**:
+  - HSTRINGs: `WindowsCreateString`, `Duplicate`, `Concat`, `Compare`, `GetRawBuffer`, compatíveis com as referências de `WindowsCreateStringReference`.
+  - Erros: `RoReportUnhandledError`, `RoFailFastWithErrorContext` (parada), `SetRestrictedErrorInfo`.
+  - `CoGetContextToken`.
+  - Aliases das funções COM que já existiam no ole32.
+- **WS2_32 sem rede**:
+  - `socket` falha com WSAENETDOWN; as funções que recebem socket falham com WSAENOTSOCK; nomes não resolvem (11001).
+  - `inet_pton` e `inet_ntop` próprios, para IPv4 e IPv6.
+  - `GetProcAddress` passa a resolver os ordinais do Winsock (o jogo importa 28 por ordinal).
+- **Outros**: `BCryptGetProperty` (ObjectLength e HashDigestLength), `MFCreateSourceResolver` (E_NOTIMPL com log) e `SetWasapiThreadAffinityMask`.
+
+Com isso, `bcrypt`, `combase`, `MFPlat`, `MFReadWrite`, `MMDevAPI`, `ucrtbase` e `WS2_32` do jogo resolvem todos no host. O que sobra no executável é servido pelas DLLs do `data\bin` ou pelos módulos do Xbox que o motor emula. Fica uma exceção: o `vccorlib140` (63 imports) não está no `data\bin`. Se o motor o pedir como dependência de desktop, essa será a próxima parada.
+
+**Validação.**
+- Host Linux compilado com clang 21. O gcc 15 do WSL acusa `-Werror` em `WriteWatch.cpp`, `Audio.cpp` e `stb_image.h`, arquivos que esta versão não tocou.
+- Teste novo `make test-ucrt` (`host/tests/UcrtTest.cpp`): 56 verificações passaram, incluindo `_initterm_e` com inicializadores `ms_abi` reais, printf/scanf largos, `__crt_lc_time_data`, HSTRINGs, Winsock e `LoadLibrary("ucrtbase.dll")`.
+- Os testes de arquivos, handles, threads, memória, exceções vetoradas, write watch, GDI e WIC continuam passando.
+- Build PS5 aprovado nas verificações de runtime/ELF/SELF. Pacote `title/dist/Playmuth-1.55.zip`, contentVersion `01.000.155`.
+- Execução no PS5 pendente.
+
+Também em aberto: a execução de 08/12 (PID 158), que ficou 21 s a 0 FPS sem parada, ainda precisa ser analisada à parte.
+
+## 05/11/2026 — título 1.54: suporte inicial ao Azimuth 1.0.4
+
+Perfil novo por SHA-256 `56d2c9cb6ccf3ae1836dee9676b64285f3a247efa2d12cf02c6c742696b3b092`, mantendo os perfis 0.9.7 e 1.0.2 e todas as verificações de layout/load config. Implementados `USER32!IsIconic` (estado WS_MINIMIZE da janela) e `KERNEL32!GetFileTime` (tempos reais pelo cache de descritores, com saídas opcionais e erros preservados). O 1.0.4 incorpora 38 contêineres DXBC estruturalmente válidos; o script de pré-compilação reconhece essa versão sem extrair HLSL pelos endereços antigos.
+
+Host Linux validou e mapeou o motor, resolvendo 291/291 imports, sem executar seu entry point. Testes de arquivos e 40 verificações de janelas/GDI passaram. Build PS5 com SDK v0.45 e Clang 21.1.8 aprovado nas verificações de runtime/ELF/SELF; ZIP conferido pelos 12 hashes do manifesto. Pacote `title/dist/Playmuth-1.54.zip`, contentVersion `01.000.154`. Execução do launcher e gameplay no PS5 ainda pendentes. Auditoria e limites em `console-reports/engine-1.0.4-audit/ANALISE.md`.
+
+---
+
 Atualizado em **28/10/2026**. Projeto: `C:\Projects\Azimuth_PS5`.
 
 Este documento consolida a implementação, as correções, as tentativas de diagnóstico e os resultados registrados no projeto. Distingue o que passou no PC, o que foi observado no PS5 e o que continua sendo hipótese. As versões do host, do GPU probe e do título têm numeração independente.

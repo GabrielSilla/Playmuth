@@ -46,6 +46,12 @@ int main(int argc,char** argv) {
         check(win_RegisterClassExW(&wc)!=0,"RegisterClassExW");
         auto h=win_CreateWindowExW(0,w16(u"Gdi.Test"),w16(u""),0xcf0000,0,0,64,32,nullptr,nullptr,nullptr,nullptr);
         check(h!=nullptr,"CreateWindowExW");
+        check(!win_IsIconic(h),"normal window is not iconic");
+        auto style=win_GetWindowLongPtrW(h,-16);
+        win_SetWindowLongPtrW(h,-16,style|0x20000000);
+        check(win_IsIconic(h),"IsIconic reads the minimized window state");
+        win_SetWindowLongPtrW(h,-16,style);
+        check(!win_IsIconic(h)&&!win_IsIconic(nullptr),"restored and invalid windows are not iconic");
         auto screen=win_GetDC(h);check(screen!=nullptr,"window DC");
         auto mem=win_CreateCompatibleDC(screen);auto bmp=win_CreateCompatibleBitmap(screen,64,32);
         check(mem&&bmp,"memory DC and compatible bitmap");

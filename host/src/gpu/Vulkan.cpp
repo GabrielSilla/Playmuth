@@ -9,6 +9,11 @@
 #include <cstring>
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan_core.h>
+#include "../HostHeap.h"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include <mutex>
 #include <set>
 #include <string>
@@ -45,6 +50,8 @@ const char* const PresentExtensions[]={"VK_KHR_display","VK_EXT_headless_surface
 const char* const HostCommands[]={"vkCreateWin32SurfaceKHR","vkGetPhysicalDeviceWin32PresentationSupportKHR"};
 
 std::mutex lock;
+extern std::mutex overlayLock;   // the overlay's (end of this file)
+extern VkInstance overlayInstance;
 GetProc driverDeviceProcAddr;
 EnumerateInstance driverInstanceExtensions;
 EnumerateDevice driverDeviceExtensions;
@@ -190,6 +197,7 @@ extern "C" int32_t hostVulkanCreateInstance(const void* info,void* instance) {
     copy.enabledExtensionCount=uint32_t(names.size());
     copy.ppEnabledExtensionNames=names.empty()?nullptr:names.data();
     int32_t result=call(&copy,nullptr,static_cast<VkInstance*>(instance));
+    if(result>=0){std::lock_guard<std::mutex> guard(overlayLock);overlayInstance=*static_cast<VkInstance*>(instance);}
     log("Vulkan: vkCreateInstance "+std::to_string(result)+"; extensoes do driver:"+(list.empty()?" nenhuma":list)+
         (provided.empty()?"":"; do host:"+provided));
     return result;
@@ -263,4 +271,336 @@ extern "C" uint32_t hostVulkanWin32PresentationSupport(void*,uint32_t){return 1;
 extern "C" void hostVulkanError(const char* command,int32_t result) {
     std::lock_guard<std::mutex> guard(lock);
     reportOnce(std::string("Vulkan: ")+command+" devolveu "+std::to_string(result)+" (erro do driver)");
+}
+
+// ---- Device memory for the memory report (title 1.57) ----------------------
+namespace {
+std::mutex memoryLock;
+struct LiveMemory {uint64_t size;uint32_t type;};
+std::unordered_map<uint64_t,LiveMemory> liveMemory;
+azimuth::gpu::VulkanMemoryStats memoryTotals;
+}
+extern "C" void hostVulkanMemoryAllocated(uint64_t memory,uint64_t size,uint32_t type) {
+    std::lock_guard<std::mutex> guard(memoryLock);
+    liveMemory[memory]={size,type};
+    memoryTotals.liveBytes+=size;++memoryTotals.liveCount;memoryTotals.allocatedSince+=size;
+    if(type<32)memoryTotals.typeBytes[type]+=size;
+    if(memoryTotals.liveBytes>memoryTotals.peakBytes)memoryTotals.peakBytes=memoryTotals.liveBytes;
+}
+extern "C" void hostVulkanMemoryFreed(uint64_t memory) {
+    std::lock_guard<std::mutex> guard(memoryLock);
+    auto found=liveMemory.find(memory);
+    if(found==liveMemory.end())return;
+    memoryTotals.liveBytes-=found->second.size;--memoryTotals.liveCount;memoryTotals.freedSince+=found->second.size;
+    if(found->second.type<32)memoryTotals.typeBytes[found->second.type]-=found->second.size;
+    liveMemory.erase(found);
+}
+extern "C" void hostVulkanMemoryFailed(uint64_t size,uint32_t type,int32_t result) {
+    uint64_t live;
+    {std::lock_guard<std::mutex> guard(memoryLock);++memoryTotals.failures;memoryTotals.lastFailedSize=size;live=memoryTotals.liveBytes;}
+    static std::atomic<unsigned> reports{0};
+    if(reports++<20)log("Vulkan: vkAllocateMemory de "+std::to_string(size>>10)+" KiB no tipo "+std::to_string(type)+" falhou ("+
+                        std::to_string(result)+"); memoria do dispositivo viva "+std::to_string(live>>20)+" MiB");
+}
+azimuth::gpu::VulkanMemoryStats azimuth::gpu::vulkanMemoryStats() {
+    std::lock_guard<std::mutex> guard(memoryLock);
+    auto stats=memoryTotals;
+    for(auto& entry:liveMemory)if(entry.second.size>stats.largestLive)stats.largestLive=entry.second.size;
+    memoryTotals.allocatedSince=memoryTotals.freedSince=0;
+    return stats;
+}
+
+// ---- On-screen overlay: frame rate and memory (title 1.61) -----------------
+// A panel in the bottom right corner of the game's picture: frames per second
+// and the console's direct memory in use. Before each present a command
+// buffer copies the panel into the swap chain image (made with transfer
+// writes, vulkan_abi.c); it waits on the present's semaphores and the present
+// then waits on its own. Any failure turns the overlay off for the run.
+namespace {
+std::mutex overlayLock;
+VkInstance overlayInstance=VK_NULL_HANDLE;
+std::atomic<bool> overlayOff{false};
+std::atomic<uint64_t> overlayUsed{0},overlayTotal{0},overlayLargestFree{0};
+std::atomic<bool> overlayPartial{false};
+
+struct OverlayDevice {
+    VkDevice device=VK_NULL_HANDLE;VkPhysicalDevice physical=VK_NULL_HANDLE;
+    PFN_vkCreateCommandPool createCommandPool=nullptr;PFN_vkAllocateCommandBuffers allocateCommandBuffers=nullptr;
+    PFN_vkFreeCommandBuffers freeCommandBuffers=nullptr;PFN_vkBeginCommandBuffer begin=nullptr;PFN_vkEndCommandBuffer end=nullptr;
+    PFN_vkResetCommandBuffer reset=nullptr;PFN_vkCmdPipelineBarrier barrier=nullptr;PFN_vkCmdCopyBufferToImage copy=nullptr;
+    PFN_vkQueueSubmit submit=nullptr;PFN_vkCreateFence createFence=nullptr;PFN_vkDestroyFence destroyFence=nullptr;
+    PFN_vkWaitForFences waitForFences=nullptr;PFN_vkResetFences resetFences=nullptr;PFN_vkCreateSemaphore createSemaphore=nullptr;
+    PFN_vkDestroySemaphore destroySemaphore=nullptr;PFN_vkCreateBuffer createBuffer=nullptr;PFN_vkDestroyBuffer destroyBuffer=nullptr;
+    PFN_vkGetBufferMemoryRequirements requirements=nullptr;PFN_vkAllocateMemory allocate=nullptr;PFN_vkFreeMemory free=nullptr;
+    PFN_vkBindBufferMemory bind=nullptr;PFN_vkMapMemory map=nullptr;PFN_vkGetSwapchainImagesKHR swapchainImages=nullptr;
+    VkPhysicalDeviceMemoryProperties memory{};
+    std::unordered_map<uint32_t,VkCommandPool> pools;   // by queue family
+    bool ready=false;
+};
+struct OverlayImage {VkCommandBuffer commands=VK_NULL_HANDLE;VkCommandPool pool=VK_NULL_HANDLE;VkFence fence=VK_NULL_HANDLE;VkSemaphore done=VK_NULL_HANDLE;};
+struct OverlaySwapchain {
+    VkDevice device=VK_NULL_HANDLE;VkFormat format=VK_FORMAT_UNDEFINED;VkExtent2D extent{};
+    std::vector<VkImage> images;std::vector<OverlayImage> perImage;
+    VkBuffer buffer=VK_NULL_HANDLE;VkDeviceMemory memory=VK_NULL_HANDLE;uint8_t* mapped=nullptr;
+    uint32_t width=0,height=0,x=0,y=0,scale=1;std::string shown;
+};
+std::unordered_map<VkDevice,OverlayDevice> overlayDevices;
+std::unordered_map<VkQueue,std::pair<VkDevice,uint32_t>> overlayQueues;
+std::unordered_map<uint64_t,OverlaySwapchain> overlaySwapchains;
+
+void overlayFail(const std::string& why){if(!overlayOff.exchange(true))log("Overlay: desligado ("+why+")");}
+
+// A 5x7 font for what the panel shows; each row is 5 bits, the left pixel the highest.
+struct Glyph {char c;uint8_t rows[7];};
+const Glyph OverlayFont[]={
+    {'0',{14,17,19,21,25,17,14}},{'1',{4,12,4,4,4,4,14}},{'2',{14,17,1,2,4,8,31}},{'3',{31,2,4,2,1,17,14}},
+    {'4',{2,6,10,18,31,2,2}},{'5',{31,16,30,1,1,17,14}},{'6',{6,8,16,30,17,17,14}},{'7',{31,1,2,4,8,8,8}},
+    {'8',{14,17,17,14,17,17,14}},{'9',{14,17,17,15,1,2,12}},{'B',{30,17,17,30,17,17,30}},{'E',{31,16,16,30,16,16,31}},
+    {'F',{31,16,16,30,16,16,16}},{'G',{14,17,16,23,17,17,15}},{'M',{17,27,21,21,17,17,17}},{'P',{30,17,17,30,16,16,16}},
+    {'S',{15,16,16,14,1,1,30}},{'.',{0,0,0,0,0,12,12}},{'/',{1,2,2,4,8,8,16}},{'-',{0,0,0,31,0,0,0}},{' ',{0,0,0,0,0,0,0}},
+};
+const uint8_t* glyphRows(char c){for(auto& g:OverlayFont)if(g.c==c)return g.rows;return OverlayFont[sizeof OverlayFont/sizeof OverlayFont[0]-1].rows;}
+constexpr unsigned PanelChars=18,PanelLines=2;
+
+// One pixel in the swap chain's format; false for a format the overlay does not write.
+bool packPixel(VkFormat format,uint8_t r,uint8_t g,uint8_t b,uint8_t* out) {
+    switch(format) {
+    case VK_FORMAT_B8G8R8A8_UNORM:case VK_FORMAT_B8G8R8A8_SRGB:out[0]=b;out[1]=g;out[2]=r;out[3]=255;return true;
+    case VK_FORMAT_R8G8B8A8_UNORM:case VK_FORMAT_R8G8B8A8_SRGB:out[0]=r;out[1]=g;out[2]=b;out[3]=255;return true;
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:{uint32_t v=uint32_t(r)*1023/255|(uint32_t(g)*1023/255)<<10|(uint32_t(b)*1023/255)<<20|3u<<30;std::memcpy(out,&v,4);return true;}
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32:{uint32_t v=uint32_t(b)*1023/255|(uint32_t(g)*1023/255)<<10|(uint32_t(r)*1023/255)<<20|3u<<30;std::memcpy(out,&v,4);return true;}
+    default:return false;
+    }
+}
+// Draws the panel's two lines into the mapped buffer (width x height, 4 bytes a pixel).
+void drawPanel(OverlaySwapchain& s,const std::string lines[PanelLines],const uint8_t colors[PanelLines][3]) {
+    uint8_t background[4],shade[4];
+    packPixel(s.format,16,16,16,background);packPixel(s.format,48,48,48,shade);
+    for(uint32_t y=0;y<s.height;++y)for(uint32_t x=0;x<s.width;++x) {
+        bool edge=x<s.scale||y<s.scale||x>=s.width-s.scale||y>=s.height-s.scale;
+        std::memcpy(s.mapped+(size_t(y)*s.width+x)*4,edge?shade:background,4);
+    }
+    for(unsigned line=0;line<PanelLines;++line) {
+        uint8_t ink[4];packPixel(s.format,colors[line][0],colors[line][1],colors[line][2],ink);
+        uint32_t top=(2+line*9)*s.scale;
+        for(size_t n=0;n<lines[line].size()&&n<PanelChars;++n) {
+            const uint8_t* rows=glyphRows(lines[line][n]);
+            uint32_t left=(2+uint32_t(n)*6)*s.scale;
+            for(uint32_t r=0;r<7;++r)for(uint32_t c=0;c<5;++c) {
+                if(!(rows[r]&(16>>c)))continue;
+                for(uint32_t dy=0;dy<s.scale;++dy)for(uint32_t dx=0;dx<s.scale;++dx) {
+                    uint32_t px=left+c*s.scale+dx,py=top+r*s.scale+dy;
+                    if(px<s.width&&py<s.height)std::memcpy(s.mapped+(size_t(py)*s.width+px)*4,ink,4);
+                }
+            }
+        }
+    }
+}
+// The memory figures, refreshed once a second on a thread of their own: the
+// walk of the direct memory ranges is too slow for the present.
+void startOverlayStats() {
+    static std::once_flag once;
+    std::call_once(once,[]{
+        std::thread([]{
+            for(;;) {
+                bool complete=true;
+                overlayUsed=azimuth::directMemoryUsed(&complete);overlayPartial=!complete;
+                overlayTotal=azimuth::directMemoryTotal();overlayLargestFree=azimuth::directMemoryFree();
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+            }
+        }).detach();
+    });
+}
+template<class F>void load(VkDevice device,const char* name,F& out){out=reinterpret_cast<F>(driverDeviceProcAddr?driverDeviceProcAddr(device,name):nullptr);}
+uint32_t memoryType(const OverlayDevice& d,uint32_t bits,VkMemoryPropertyFlags wanted) {
+    for(uint32_t n=0;n<d.memory.memoryTypeCount;++n)
+        if((bits&(1u<<n))&&(d.memory.memoryTypes[n].propertyFlags&wanted)==wanted)return n;
+    return ~0u;
+}
+// The buffer with the panel, mapped (overlayLock held).
+bool makeBuffer(OverlayDevice& d,OverlaySwapchain& s) {
+    VkBufferCreateInfo info{};info.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    info.size=VkDeviceSize(s.width)*s.height*4;info.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT;info.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+    if(d.createBuffer(d.device,&info,nullptr,&s.buffer)<0)return false;
+    VkMemoryRequirements need{};d.requirements(d.device,s.buffer,&need);
+    uint32_t type=memoryType(d,need.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if(type==~0u)return false;
+    VkMemoryAllocateInfo allocation{};allocation.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;allocation.allocationSize=need.size;allocation.memoryTypeIndex=type;
+    if(d.allocate(d.device,&allocation,nullptr,&s.memory)<0)return false;
+    if(d.bind(d.device,s.buffer,s.memory,0)<0)return false;
+    void* p=nullptr;
+    if(d.map(d.device,s.memory,0,VK_WHOLE_SIZE,0,&p)<0||!p)return false;
+    s.mapped=static_cast<uint8_t*>(p);
+    return true;
+}
+// The command buffer, fence and semaphore of one swap chain image (overlayLock held).
+bool makeImage(OverlayDevice& d,uint32_t family,OverlayImage& image) {
+    auto& pool=d.pools[family];
+    if(!pool) {
+        VkCommandPoolCreateInfo info{};info.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        info.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;info.queueFamilyIndex=family;
+        if(d.createCommandPool(d.device,&info,nullptr,&pool)<0){pool=VK_NULL_HANDLE;return false;}
+    }
+    VkCommandBufferAllocateInfo allocation{};allocation.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    allocation.commandPool=pool;allocation.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;allocation.commandBufferCount=1;
+    if(d.allocateCommandBuffers(d.device,&allocation,&image.commands)<0)return false;
+    image.pool=pool;
+    VkFenceCreateInfo fence{};fence.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;fence.flags=VK_FENCE_CREATE_SIGNALED_BIT;
+    VkSemaphoreCreateInfo semaphore{};semaphore.sType=VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    return d.createFence(d.device,&fence,nullptr,&image.fence)>=0&&d.createSemaphore(d.device,&semaphore,nullptr,&image.done)>=0;
+}
+void destroySwapchain(OverlayDevice& d,OverlaySwapchain& s) {
+    for(auto& image:s.perImage) {
+        if(image.fence){d.waitForFences(d.device,1,&image.fence,VK_TRUE,1000000000ull);d.destroyFence(d.device,image.fence,nullptr);}
+        if(image.done)d.destroySemaphore(d.device,image.done,nullptr);
+        if(image.commands)d.freeCommandBuffers(d.device,image.pool,1,&image.commands);
+    }
+    if(s.buffer)d.destroyBuffer(d.device,s.buffer,nullptr);
+    if(s.memory)d.free(d.device,s.memory,nullptr);   // unmapped with it
+}
+}
+
+extern "C" void hostOverlayDevice(void* physicalDevice,void* device) {
+    if(overlayOff)return;
+    std::lock_guard<std::mutex> guard(overlayLock);
+    auto vk=static_cast<VkDevice>(device);
+    OverlayDevice d;d.device=vk;d.physical=static_cast<VkPhysicalDevice>(physicalDevice);
+    load(vk,"vkCreateCommandPool",d.createCommandPool);load(vk,"vkAllocateCommandBuffers",d.allocateCommandBuffers);
+    load(vk,"vkFreeCommandBuffers",d.freeCommandBuffers);load(vk,"vkBeginCommandBuffer",d.begin);load(vk,"vkEndCommandBuffer",d.end);
+    load(vk,"vkResetCommandBuffer",d.reset);load(vk,"vkCmdPipelineBarrier",d.barrier);load(vk,"vkCmdCopyBufferToImage",d.copy);
+    load(vk,"vkQueueSubmit",d.submit);load(vk,"vkCreateFence",d.createFence);load(vk,"vkDestroyFence",d.destroyFence);
+    load(vk,"vkWaitForFences",d.waitForFences);load(vk,"vkResetFences",d.resetFences);load(vk,"vkCreateSemaphore",d.createSemaphore);
+    load(vk,"vkDestroySemaphore",d.destroySemaphore);load(vk,"vkCreateBuffer",d.createBuffer);load(vk,"vkDestroyBuffer",d.destroyBuffer);
+    load(vk,"vkGetBufferMemoryRequirements",d.requirements);load(vk,"vkAllocateMemory",d.allocate);load(vk,"vkFreeMemory",d.free);
+    load(vk,"vkBindBufferMemory",d.bind);load(vk,"vkMapMemory",d.map);load(vk,"vkGetSwapchainImagesKHR",d.swapchainImages);
+    auto properties=reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(overlayInstance&&driver()?driver()(overlayInstance,"vkGetPhysicalDeviceMemoryProperties"):nullptr);
+    if(properties)properties(d.physical,&d.memory);
+    std::string missing;
+    auto need=[&](const void* f,const char* name){if(!f)missing+=std::string(" ")+name;};
+    need((void*)d.createCommandPool,"vkCreateCommandPool");need((void*)d.allocateCommandBuffers,"vkAllocateCommandBuffers");
+    need((void*)d.freeCommandBuffers,"vkFreeCommandBuffers");need((void*)d.begin,"vkBeginCommandBuffer");need((void*)d.end,"vkEndCommandBuffer");
+    need((void*)d.reset,"vkResetCommandBuffer");need((void*)d.barrier,"vkCmdPipelineBarrier");need((void*)d.copy,"vkCmdCopyBufferToImage");
+    need((void*)d.submit,"vkQueueSubmit");need((void*)d.createFence,"vkCreateFence");need((void*)d.destroyFence,"vkDestroyFence");
+    need((void*)d.waitForFences,"vkWaitForFences");need((void*)d.resetFences,"vkResetFences");need((void*)d.createSemaphore,"vkCreateSemaphore");
+    need((void*)d.destroySemaphore,"vkDestroySemaphore");need((void*)d.createBuffer,"vkCreateBuffer");need((void*)d.destroyBuffer,"vkDestroyBuffer");
+    need((void*)d.requirements,"vkGetBufferMemoryRequirements");need((void*)d.allocate,"vkAllocateMemory");need((void*)d.free,"vkFreeMemory");
+    need((void*)d.bind,"vkBindBufferMemory");need((void*)d.map,"vkMapMemory");need((void*)d.swapchainImages,"vkGetSwapchainImagesKHR");
+    need((void*)properties,"vkGetPhysicalDeviceMemoryProperties");
+    if(!d.memory.memoryTypeCount)missing+=" (tipos de memoria)";
+    d.ready=missing.empty();
+    if(!d.ready)log("Overlay: desligado neste dispositivo; faltam do driver:"+missing);
+    overlayDevices[vk]=d;
+}
+extern "C" void hostOverlayQueue(void* device,uint32_t family,void* queue) {
+    std::lock_guard<std::mutex> guard(overlayLock);
+    overlayQueues[static_cast<VkQueue>(queue)]={static_cast<VkDevice>(device),family};
+}
+extern "C" void hostOverlaySwapchain(void* device,uint64_t swapchain,const void* info,int32_t transfer) {
+    if(overlayOff||!info)return;
+    std::lock_guard<std::mutex> guard(overlayLock);
+    auto found=overlayDevices.find(static_cast<VkDevice>(device));
+    if(found==overlayDevices.end()||!found->second.ready)return;
+    auto& d=found->second;
+    auto create=static_cast<const VkSwapchainCreateInfoKHR*>(info);
+    if(!transfer){log("Overlay: o swap chain nao aceita escrita por copia; overlay desligado nele");return;}
+    uint8_t probe[4];
+    if(!packPixel(create->imageFormat,0,0,0,probe)){log("Overlay: formato "+std::to_string(int(create->imageFormat))+" do swap chain sem suporte; overlay desligado nele");return;}
+    OverlaySwapchain s;s.device=d.device;s.format=create->imageFormat;s.extent=create->imageExtent;
+    uint32_t count=0;
+    auto handle=reinterpret_cast<VkSwapchainKHR>(swapchain);
+    if(d.swapchainImages(d.device,handle,&count,nullptr)<0||!count)return;
+    s.images.resize(count);
+    if(d.swapchainImages(d.device,handle,&count,s.images.data())<0)return;
+    s.perImage.resize(count);
+    s.scale=std::max(2u,s.extent.height/720);   // 3 at 2160 lines, 2 at 1080 (1.61 had twice this: too large)
+    s.width=(PanelChars*6+3)*s.scale;s.height=(PanelLines*9+3)*s.scale;
+    if(s.width+8>s.extent.width||s.height+8>s.extent.height)return;
+    uint32_t margin=s.extent.height/80;
+    s.x=s.extent.width-s.width-margin;s.y=s.extent.height-s.height-margin;
+    if(!makeBuffer(d,s)){destroySwapchain(d,s);overlayFail("buffer do painel nao foi criado");return;}
+    startOverlayStats();
+    log("Overlay: painel de "+std::to_string(s.width)+"x"+std::to_string(s.height)+" em "+std::to_string(s.x)+","+std::to_string(s.y)+
+        " de um swap chain "+std::to_string(s.extent.width)+"x"+std::to_string(s.extent.height)+" ("+std::to_string(count)+" imagens, formato "+
+        std::to_string(int(s.format))+")");
+    overlaySwapchains[swapchain]=std::move(s);
+}
+extern "C" void hostOverlaySwapchainDestroyed(void*,uint64_t swapchain) {
+    std::lock_guard<std::mutex> guard(overlayLock);
+    auto found=overlaySwapchains.find(swapchain);
+    if(found==overlaySwapchains.end())return;
+    auto d=overlayDevices.find(found->second.device);
+    if(d!=overlayDevices.end())destroySwapchain(d->second,found->second);
+    overlaySwapchains.erase(found);
+}
+extern "C" int32_t hostOverlayPresent(void* queue,const void* infoPointer,uint64_t* replacement) {
+    if(overlayOff||!infoPointer||!replacement)return 0;
+    auto info=static_cast<const VkPresentInfoKHR*>(infoPointer);
+    if(info->swapchainCount<1||!info->pSwapchains||!info->pImageIndices)return 0;
+    std::lock_guard<std::mutex> guard(overlayLock);
+    auto chain=overlaySwapchains.find(reinterpret_cast<uint64_t>(info->pSwapchains[0]));
+    auto q=overlayQueues.find(static_cast<VkQueue>(queue));
+    if(chain==overlaySwapchains.end()||q==overlayQueues.end())return 0;
+    auto& s=chain->second;
+    auto dev=overlayDevices.find(s.device);
+    if(dev==overlayDevices.end())return 0;
+    auto& d=dev->second;
+    uint32_t index=info->pImageIndices[0];
+    if(index>=s.images.size())return 0;
+    // Frames per second over the last half second or more.
+    static auto since=std::chrono::steady_clock::now();static unsigned frames=0;static double fps=0;
+    ++frames;
+    auto now=std::chrono::steady_clock::now();double elapsed=std::chrono::duration<double>(now-since).count();
+    if(elapsed>=0.5){fps=frames/elapsed;frames=0;since=now;}
+    // The text, drawn again only when it changes.
+    char fpsText[32],memoryText[32];
+    std::snprintf(fpsText,sizeof fpsText,"FPS %.1f",fps);
+    double used=double(overlayUsed.load())/(1u<<30),total=double(overlayTotal.load())/(1u<<30);
+    if(total>0)std::snprintf(memoryText,sizeof memoryText,"MEM %.2f/%.2f GB",used,total);
+    else std::snprintf(memoryText,sizeof memoryText,"MEM -");
+    std::string lines[PanelLines]={fpsText,memoryText};
+    if(lines[0]+lines[1]!=s.shown) {
+        uint8_t colors[PanelLines][3]={{255,255,255},{255,255,255}};
+        if(fps<30){colors[0][0]=255;colors[0][1]=80;colors[0][2]=80;}
+        else if(fps<55){colors[0][0]=255;colors[0][1]=210;colors[0][2]=60;}
+        else{colors[0][0]=110;colors[0][1]=230;colors[0][2]=110;}
+        if(total>0&&used>total-0.75){colors[1][0]=255;colors[1][1]=80;colors[1][2]=80;}
+        else if(total>0&&used>total-2){colors[1][0]=255;colors[1][1]=210;colors[1][2]=60;}
+        drawPanel(s,lines,colors);s.shown=lines[0]+lines[1];
+    }
+    auto& image=s.perImage[index];
+    if(!image.commands&&!makeImage(d,q->second.second,image)){overlayFail("comandos do overlay nao foram criados");return 0;}
+    if(d.waitForFences(d.device,1,&image.fence,VK_TRUE,1000000000ull)<0){overlayFail("espera do quadro anterior falhou");return 0;}
+    d.resetFences(d.device,1,&image.fence);
+    d.reset(image.commands,0);
+    VkCommandBufferBeginInfo begin{};begin.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    d.begin(image.commands,&begin);
+    VkImageMemoryBarrier toCopy{};toCopy.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    toCopy.srcAccessMask=0;toCopy.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+    toCopy.oldLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;toCopy.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toCopy.srcQueueFamilyIndex=toCopy.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;toCopy.image=s.images[index];
+    toCopy.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+    d.barrier(image.commands,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&toCopy);
+    VkBufferImageCopy region{};
+    region.bufferRowLength=s.width;region.bufferImageHeight=s.height;
+    region.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
+    region.imageOffset={int32_t(s.x),int32_t(s.y),0};region.imageExtent={s.width,s.height,1};
+    d.copy(image.commands,s.buffer,s.images[index],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&region);
+    VkImageMemoryBarrier toPresent=toCopy;
+    toPresent.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;toPresent.dstAccessMask=0;
+    toPresent.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;toPresent.newLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    d.barrier(image.commands,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,0,0,nullptr,0,nullptr,1,&toPresent);
+    if(d.end(image.commands)<0){overlayFail("gravar os comandos falhou");return 0;}
+    std::vector<VkPipelineStageFlags> stages(info->waitSemaphoreCount,VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkSubmitInfo submit{};submit.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.waitSemaphoreCount=info->waitSemaphoreCount;submit.pWaitSemaphores=info->pWaitSemaphores;submit.pWaitDstStageMask=stages.data();
+    submit.commandBufferCount=1;submit.pCommandBuffers=&image.commands;
+    submit.signalSemaphoreCount=1;submit.pSignalSemaphores=&image.done;
+    if(int32_t result=d.submit(static_cast<VkQueue>(queue),1,&submit,image.fence);result<0) {
+        overlayFail("vkQueueSubmit "+std::to_string(result));
+        return 0;
+    }
+    static bool first=true;
+    if(first){first=false;log("Overlay: primeiro quadro com o painel (imagem "+std::to_string(index)+")");}
+    *replacement=reinterpret_cast<uint64_t>(image.done);
+    return 1;
 }

@@ -753,6 +753,21 @@ extern "C" int32_t win_GetFileInformationByHandleEx(void* handle,uint32_t kind,v
     log("GetFileInformationByHandleEx: classe "+std::to_string(kind)+" ainda sem implementacao");
     setLastError(ErrorInvalidParameter);return 0;
 }
+extern "C" int32_t win_GetFileTime(void* handle,int64_t* creation,int64_t* access,int64_t* write) {
+    auto file=findHandleOf<File>(handle);
+    if(!file){setLastError(ErrorInvalidHandle);return 0;}
+    struct stat info;
+    {Descriptor d(*file);
+        if(d.fd<0){failWith(errno,file->host);return 0;}
+        if(fstat(d.fd,&info)){failWith(errno,file->host);return 0;}
+    }
+    // FILETIME is only DWORD-aligned in the Windows ABI; do not assume an
+    // aligned int64_t destination. Any of the three outputs may be null.
+    if(creation){auto value=fileTime(created(info));std::memcpy(creation,&value,8);}
+    if(access){auto value=fileTime(accessed(info));std::memcpy(access,&value,8);}
+    if(write){auto value=fileTime(modified(info));std::memcpy(write,&value,8);}
+    return 1;
+}
 // BY_HANDLE_FILE_INFORMATION (52 bytes): attributes, three FILETIMEs, volume
 // serial, size high/low, links, file index high/low.
 extern "C" int32_t win_GetFileInformationByHandle(void* handle,void* data) {
@@ -845,6 +860,35 @@ extern "C" int32_t win_CopyFileW(const uint16_t* from,const uint16_t* to,int32_t
     if(!resolve(from,fromGuest,fromHost)||!resolve(to,toGuest,toHost))return 0;
     if(int error=copyContents(fromHost,toHost,failIfExists)){setLastError(error==EEXIST?ErrorFileExists:error==ENOENT?missingError(fromHost):errorFromErrno(error));return 0;}
     return 1;
+}
+// The Windows 8 forms msvcp140 uses (title 1.55). CREATEFILE2_EXTENDED_PARAMETERS:
+// size, attributes, flags, security QoS flags (32 bits each), then the
+// security attributes and the template file.
+extern "C" void* win_CreateFile2(const uint16_t* name,uint32_t access,uint32_t share,uint32_t disposition,const void* parameters) {
+    uint32_t fields[4]={};void* pointers[2]={};
+    if(parameters){std::memcpy(fields,parameters,16);std::memcpy(pointers,static_cast<const uint8_t*>(parameters)+16,16);}
+    return win_CreateFileW(name,access,share,pointers[0],disposition,fields[1]|fields[2]|fields[3],pointers[1]);
+}
+// COPYFILE2_EXTENDED_PARAMETERS: size, copy flags (COPY_FILE_FAIL_IF_EXISTS
+// is 1), cancel flag, progress callback. The copy is one step, so the
+// callback is never called. The result is an HRESULT.
+extern "C" int32_t win_CopyFile2(const uint16_t* from,const uint16_t* to,const void* parameters) {
+    uint32_t fields[2]={};
+    if(parameters)std::memcpy(fields,parameters,8);
+    if(fields[1]&~1u)log("CopyFile2: flags "+std::to_string(fields[1])+" alem de COPY_FILE_FAIL_IF_EXISTS ignoradas");
+    if(win_CopyFileW(from,to,int32_t(fields[1]&1)))return 0;
+    return int32_t(0x80070000u|(win_GetLastError()&0xffff));
+}
+// Links: the console's system libraries have no link or symlink (the SDK's
+// static C library would issue the raw system calls), so they fail with
+// ERROR_NOT_SUPPORTED, as on a file system without links.
+extern "C" int32_t win_CreateHardLinkW(const uint16_t* link,const uint16_t*,void*) {
+    log("CreateHardLinkW sem suporte no host: "+(link?utf8Of(fromGuest(link)):std::string("(nulo)")));
+    setLastError(50);return 0;   // ERROR_NOT_SUPPORTED
+}
+extern "C" uint8_t win_CreateSymbolicLinkW(const uint16_t* link,const uint16_t*,uint32_t) {
+    log("CreateSymbolicLinkW sem suporte no host: "+(link?utf8Of(fromGuest(link)):std::string("(nulo)")));
+    setLastError(50);return 0;
 }
 extern "C" int32_t win_GetDiskFreeSpaceExW(const uint16_t* directory,uint64_t* available,uint64_t* total,uint64_t* free) {
     std::u16string guest;std::string host;
