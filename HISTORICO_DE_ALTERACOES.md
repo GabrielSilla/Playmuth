@@ -1,5 +1,13 @@
 # Histórico de alterações — Azimuth_PS5
 
+## 09/12/2026 — título 1.63: vibração do DualSense
+
+O DualSense não vibrava nos jogos, embora o motor do jogo chamasse a vibração normalmente (relatado e testado no console em Forza Horizon 2 na [issue 3](https://github.com/GabrielSilla/Playmuth/issues/3)).
+- **Causa:** no PS5 o `libScePad` abre o DualSense no modo de feedback háptico, e nesse modo o sistema descarta a vibração de dois motores pedida por `scePadSetVibration`.
+- **Correção** (`host/src/Input.cpp`): logo depois de obter o handle do controle, o host chama `scePadSetVibrationMode(handle, 2)`. O modo 2 emula os dois motores nos atuadores do DualSense. O resultado vai para o log ("Controle: scePadSetVibrationMode(2) …").
+
+Build PS5 aprovado; o título passa a importar `scePadSetVibrationMode`. Pacote `title/dist/Playmuth-1.63.zip`, contentVersion `01.000.163`.
+
 ## 09/12/2026 — título 1.62: overlay menor
 
 O painel de FPS e memória da 1.61 ficou grande demais na tela.

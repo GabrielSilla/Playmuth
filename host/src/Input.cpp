@@ -22,6 +22,7 @@ int scePadOpen(int32_t user,int32_t type,int32_t index,void* parameters);
 int scePadGetHandle(int32_t user,int32_t type,int32_t index);
 int scePadReadState(int32_t handle,void* data);
 int scePadSetVibration(int32_t handle,const void* parameters);   // ScePadVibrationParam: large motor, small motor
+int scePadSetVibrationMode(int32_t handle,int32_t mode);
 }
 #endif
 
@@ -48,6 +49,13 @@ int open() {
     win32::log("Controle: scePadInit "+std::to_string(pad)+", scePadOpen "+std::to_string(handle));
     if(handle<0)handle=scePadGetHandle(user,0,0);
     if(handle<0)win32::log("Controle: sem acesso ao controle (scePadGetHandle "+std::to_string(handle)+")");
+    else {
+        // The DualSense starts in haptic feedback mode, which drops the two
+        // motor rumble of scePadSetVibration; mode 2 emulates the motors on
+        // its actuators (title 1.63, GitHub issue 3, tested on the console).
+        int mode=scePadSetVibrationMode(handle,2);
+        win32::log("Controle: scePadSetVibrationMode(2) "+std::to_string(mode));
+    }
     return handle;
 }
 void poll() {

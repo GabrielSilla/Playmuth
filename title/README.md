@@ -1,4 +1,6 @@
-# Playmuth (Azimuth_PS5 como título) — 1.62
+# Playmuth (Azimuth_PS5 como título) — 1.63
+
+**Build 1.63 (09/12/2026):** vibração do DualSense: o controle passa para o modo de vibração compatível (`scePadSetVibrationMode` modo 2) assim que é aberto, como proposto e testado na issue 3. Pacote `dist/Playmuth-1.63.zip`.
 
 **Build 1.62 (09/12/2026):** o overlay de FPS e memória com metade do tamanho (escala 3 em 4K, 2 em 1080p) e mais perto da borda. Pacote `dist/Playmuth-1.62.zip`.
 
