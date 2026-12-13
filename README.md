@@ -2,107 +2,64 @@
 
 # Playmuth
 
-**Playmuth** roda o motor [Azimuth](https://almost-there-games.itch.io/azimuth) no PS5 como um aplicativo homebrew nativo. Com ele, o Forza Horizon 2 roda no console em 4K, MSAA 4x e 60 FPS, com o controle do PS5.
+[English](#english) · [Português (Brasil)](#português-brasil)
 
-> Projeto independente e **não oficial**. Não tem ligação com a Almost There Games (Azimuth), a Microsoft, a Playground Games nem a Sony. O Playmuth **não inclui** o Azimuth nem nenhum arquivo de jogo: você precisa ter os seus.
+## English
 
-## Como usar
+Playmuth runs the [Azimuth](https://almost-there-games.itch.io/azimuth) engine on PS5 as a native homebrew app, with DualSense support for **Forza Horizon 2** and **Forza Horizon 3**.
 
-### 1. Separe o que você precisa
+This is an independent, unofficial project. Bring your own copies of Azimuth and the game. Neither is included in the Playmuth package.
 
-- PS5 com suporte a homebrew e um jeito de registrar aplicativos em pasta (ShadowMountPlus, por exemplo).
-- Sua cópia do **Azimuth** (1.0.4, 1.0.2 ou 0.9.7: o Playmuth confere o `azimuth.exe` por SHA-256), configurada primeiro no PC, com usuário criado e a pasta do jogo selecionada. O suporte inicial ao **1.0.4 exige o Playmuth 1.54** e ainda aguarda validação no PS5.
-- Só para o Azimuth 0.9.7: as fontes **Arial** (`arial.ttf` e `arialbd.ttf`) da sua instalação do Windows, usadas pelo launcher dele. O 1.0.2 usa as fontes que já vêm com ele.
+### Installation
 
-### 2. Baixe e instale o Playmuth
+You'll need a PS5 that can run homebrew, an app manager that can register homebrew folders (such as ShadowMountPlus), and a Windows PC for the initial Azimuth setup. Playmuth accepts Azimuth 0.9.7, 1.0.2, and 1.0.4. Use **Azimuth 1.0.4** for Forza Horizon 3.
 
-Baixe o arquivo **`Playmuth-<versão>.zip`** da versão mais recente em **[Releases](../../releases)**. O arquivo com o sufixo `-source.zip` contém o código-fonte e não é o pacote de instalação.
+1. **Download Playmuth.** Get the latest `Playmuth-<version>.zip` from [Releases](../../releases) and extract it on your PC. The `-source.zip` archive contains the source code.
+2. **Install Playmuth on your PS5.** Copy the entire `FAKE78002` folder to `/data/homebrew/FAKE78002`. Preserve the execute permissions on `eboot.bin`, `sce_module/libc.prx`, and `radv/libvulkan.prx`, then register the app with your homebrew manager.
+3. **Set up Azimuth on your PC.** Put `azimuth.exe`, the matching `data` folder, and your game folder together. Run `azimuth.exe`, create your user profile, and select the game folder in the launcher. Close Azimuth to save the settings.
+4. **Copy the configured folder to your PS5.** Transfer everything, including the game and the generated settings, to `/data/PC/FH2` on the internal SSD. Use this path for **both games**, including Forza Horizon 3. Check that `azimuth.exe` is directly inside `/data/PC/FH2`. If `azimuth.ini` contains an absolute path to the game, update it to the PS5 location. Azimuth sees `/data/PC/FH2` as `E:\PC\FH2`, so a game folder called `Game` would be at `E:\PC\FH2\Game`.
+5. **Install fonts if you use Azimuth 0.9.7.** Copy `arial.ttf` and `arialbd.ttf` from your Windows installation to `/data/azimuth-ps5/fonts/`. Skip this step on 1.0.2 or 1.0.4.
+6. **Launch the game.** Open Playmuth from the PS5 home screen and use the DualSense to start the game in the Azimuth launcher.
 
-1. Extraia o ZIP no computador.
-2. Copie a pasta `FAKE78002` inteira para `/data/homebrew/FAKE78002` no PS5.
-3. Mantenha a permissão de execução do `eboot.bin`, do `sce_module/libc.prx` e do `radv/libvulkan.prx`.
-4. Registre o aplicativo pelo seu gerenciador de homebrew.
+### Troubleshooting
 
-### 3. Configure o Azimuth no PC antes de copiar
+When opening an issue, include your Playmuth and Azimuth versions and attach `title.txt` and `host.txt` from `/data/azimuth-ps5/`, plus `data/logs/azimuth.log` from the Azimuth folder. If you already relaunched Playmuth, the previous host log is `host-anterior.txt`.
 
-**É necessário fazer a configuração inicial no PC antes de enviar os arquivos para o PS5.**
+### Development and license
 
-1. No PC, coloque o `azimuth.exe`, a pasta `data` e a pasta do jogo dentro de uma mesma pasta, como `FH2`.
-2. Abra o `azimuth.exe` no PC e crie seu usuário no launcher.
-3. Aponte o Azimuth para a pasta do jogo e conclua a configuração inicial.
-4. Feche o Azimuth para que as configurações sejam salvas.
-5. Copie **a pasta inteira, incluindo o jogo, a pasta `data` e todas as configurações geradas**, para o SSD interno do PS5, em `/data/PC/FH2`.
+Playmuth loads the original `azimuth.exe` and implements the Windows APIs it needs. It translates D3D12 to Vulkan with vkd3d-proton and runs Vulkan on Mesa's RADV driver for PS5.
 
-No PS5, a estrutura deve ser semelhante a esta (o nome da pasta do jogo pode variar):
+See the [build guide](title/README.md), [implemented Windows APIs](docs/APIS_IMPLEMENTADAS.md), [PS5 knowledge base](docs/BASE_DE_CONHECIMENTO_PS5.md), [project overview](docs/PROJETO.md), and [changelog](HISTORICO_DE_ALTERACOES.md). These documents are in Portuguese.
 
-```text
-/data/PC/FH2/
-├── azimuth.exe
-├── data/
-└── Anthem_1.0.0.64_x64__8wekyb3d8bbwe/
-```
-
-Use a pasta `data` que acompanha a mesma versão do `azimuth.exe`; não misture os arquivos das versões 0.9.7, 1.0.2 e 1.0.4.
-
-Mantenha a estrutura de pastas usada no PC. Se o caminho do jogo salvo no `azimuth.ini` for absoluto, ajuste-o para o caminho correspondente no PS5, usando o mapeamento abaixo:
-
-| Caminho no PS5 | Caminho dentro do Azimuth |
-|---|---|
-| `/data` | `E:\` |
-| `/data/PC/FH2` | `E:\PC\FH2` |
-
-O pendrive também funciona em `/mnt/usbN/PC/FH2`, mas é lento demais para o jogo carregar direito. Use o SSD interno para jogar.
-
-### 4. Prepare as fontes, se usar o Azimuth 0.9.7
-
-Copie `arial.ttf` e `arialbd.ttf` da sua instalação do Windows para `/data/azimuth-ps5/fonts/` no PS5. Confira se a extensão dos arquivos é mesmo `.ttf`.
-
-**No Azimuth 1.0.2 ou 1.0.4, pule esta etapa:** eles usam as fontes da própria pasta `data`.
-
-### 5. Abra e jogue
-
-Abra o **Playmuth** no menu do PS5. Ele carrega o Azimuth e mostra o launcher; use o controle do PS5 para selecionar e iniciar o jogo.
-
-## Problemas
-
-O Playmuth grava os logs em `/data/azimuth-ps5/`:
-
-- `title.txt`: versão e como a execução terminou.
-- `host.txt`: log completo. A execução anterior fica em `host-anterior.txt`.
-
-O log do próprio Azimuth fica em `data/logs/azimuth.log`, dentro da pasta dele. Ao abrir um issue, anexe esses arquivos e diga a versão do Playmuth e do Azimuth.
-
-## Como funciona
-
-O Playmuth carrega o `azimuth.exe` original sem modificá-lo e implementa as APIs do Windows que ele usa (kernel32, D3D12/DXGI, XAudio2, DirectWrite, WIC, Windows.Gaming.Input e outras). Por baixo:
-
-- O D3D12 vira Vulkan pelo [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton).
-- O Vulkan roda no driver RADV do [Mesa](https://mesa3d.org) compilado para o PS5.
-- A tela, o áudio e o controle usam as bibliotecas do próprio console.
-
-## Para desenvolvedores
-
-- Como compilar e o histórico técnico do título: [title/README.md](title/README.md). Em resumo: no WSL Ubuntu com o ps5-payload-sdk v0.45 em `/opt/ps5-payload-sdk`, execute `bash title/build.sh` na raiz do projeto. O script prepara as dependências e gera o pacote em `title/dist/`.
-- O que se aprendeu programando para o PS5 (runtime, RADV/Vulkan, D3D12 → Vulkan, emulação do Windows): [docs/BASE_DE_CONHECIMENTO_PS5.md](docs/BASE_DE_CONHECIMENTO_PS5.md).
-- APIs do Windows implementadas: [docs/APIS_IMPLEMENTADAS.md](docs/APIS_IMPLEMENTADAS.md).
-- Histórico de todas as versões: [HISTORICO_DE_ALTERACOES.md](HISTORICO_DE_ALTERACOES.md). Visão geral das fases do projeto (que começou como "Azimuth_PS5"): [docs/PROJETO.md](docs/PROJETO.md).
-
-## Licença
-
-GPL-3.0-or-later. O aplicativo inclui componentes de terceiros: PS5 Native App Boilerplate (GPL-3.0), ps5-payload-sdk (GPL-3.0 e BSD), Mesa/RADV (MIT), vkd3d-proton (LGPL-2.1) e LLVM (Apache-2.0 com exceção LLVM). Os textos das licenças estão na pasta `licenses` do pacote. O código-fonte está neste repositório, e o de cada versão também vai anexado na respectiva release.
+Playmuth is licensed under [GPL-3.0-or-later](LICENSE). Third-party licenses are in the release package's `licenses` folder. Source code is available in this repository and attached to each release.
 
 ---
 
-## English summary
+## Português (Brasil)
 
-**Playmuth** runs the [Azimuth](https://almost-there-games.itch.io/azimuth) engine on the PS5 as a native homebrew app, which plays Forza Horizon 2 at 4K, 4x MSAA, 60 fps with the PS5 controller. It is an independent, **unofficial** project, not affiliated with Almost There Games, Microsoft, Playground Games or Sony. It does **not** include Azimuth or any game files.
+O Playmuth roda o motor [Azimuth](https://almost-there-games.itch.io/azimuth) no PS5 como um aplicativo homebrew nativo, com suporte ao DualSense no **Forza Horizon 2** e no **Forza Horizon 3**.
 
-**Install:**
+Este é um projeto independente e não oficial. Use suas próprias cópias do Azimuth e do jogo. Eles não vêm no pacote do Playmuth.
 
-1. Copy the `FAKE78002` folder from the release zip to `/data/homebrew/FAKE78002` and register it with your homebrew manager.
-2. **Set up Azimuth 1.0.4, 1.0.2 or 0.9.7 on your PC first:** launch it, create your user, select the game folder and close Azimuth to save the settings. Keep `azimuth.exe`, `data` and the game folder together. Initial 1.0.4 support requires Playmuth 1.54 and is pending PS5 validation.
-3. Copy that **entire folder**, including the game and generated settings, to `/data/PC/FH2`, so the executable is at `/data/PC/FH2/azimuth.exe`. If the saved game path is absolute, adjust it for the PS5: `/data/PC/FH2` maps to `E:\PC\FH2`.
-4. Azimuth 0.9.7 only: put `arial.ttf` and `arialbd.ttf` in `/data/azimuth-ps5/fonts/`.
-5. Launch **Playmuth**.
+### Instalação
 
-Logs are written to `/data/azimuth-ps5/`. License: GPL-3.0-or-later. The full source code is in this repository and attached to every release; build notes in `title/README.md`.
+Você precisa de um PS5 com suporte a homebrew, um gerenciador que registre aplicativos em pasta (como o ShadowMountPlus) e um PC com Windows para configurar o Azimuth. O Playmuth aceita o Azimuth 0.9.7, 1.0.2 e 1.0.4. Para o Forza Horizon 3, use o **Azimuth 1.0.4**.
+
+1. **Baixe o Playmuth.** Pegue o `Playmuth-<versão>.zip` mais recente em [Releases](../../releases) e extraia no PC. O arquivo `-source.zip` contém o código-fonte.
+2. **Instale o Playmuth no PS5.** Copie a pasta `FAKE78002` inteira para `/data/homebrew/FAKE78002`. Mantenha a permissão de execução de `eboot.bin`, `sce_module/libc.prx` e `radv/libvulkan.prx` e registre o aplicativo no gerenciador de homebrew.
+3. **Configure o Azimuth no PC.** Coloque o `azimuth.exe`, a pasta `data` da mesma versão e a pasta do jogo juntos. Abra o `azimuth.exe`, crie seu perfil de usuário e selecione a pasta do jogo no launcher. Feche o Azimuth para salvar as configurações.
+4. **Copie a pasta configurada para o PS5.** Transfira tudo, incluindo o jogo e as configurações geradas, para `/data/PC/FH2` no SSD interno. Use esse caminho para **os dois jogos**, inclusive o Forza Horizon 3. Confira se o `azimuth.exe` ficou diretamente em `/data/PC/FH2`. Se o `azimuth.ini` tiver um caminho absoluto para o jogo, ajuste-o para o local no PS5. O Azimuth enxerga `/data/PC/FH2` como `E:\PC\FH2`, então uma pasta chamada `Jogo` ficaria em `E:\PC\FH2\Jogo`.
+5. **Instale as fontes se usar o Azimuth 0.9.7.** Copie `arial.ttf` e `arialbd.ttf` da sua instalação do Windows para `/data/azimuth-ps5/fonts/`. Pule essa etapa nas versões 1.0.2 e 1.0.4.
+6. **Inicie o jogo.** Abra o Playmuth no menu do PS5 e use o DualSense para iniciar o jogo no launcher do Azimuth.
+
+### Solução de problemas
+
+Ao abrir uma issue, informe as versões do Playmuth e do Azimuth e anexe `title.txt` e `host.txt` de `/data/azimuth-ps5/`, além de `data/logs/azimuth.log` da pasta do Azimuth. Se já abriu o Playmuth de novo, o log anterior do host fica em `host-anterior.txt`.
+
+### Desenvolvimento e licença
+
+O Playmuth carrega o `azimuth.exe` original e implementa as APIs do Windows que ele usa. O vkd3d-proton traduz D3D12 para Vulkan, que roda no driver RADV do Mesa para PS5.
+
+Veja o [guia de compilação](title/README.md), as [APIs do Windows implementadas](docs/APIS_IMPLEMENTADAS.md), a [base de conhecimento do PS5](docs/BASE_DE_CONHECIMENTO_PS5.md), a [visão geral do projeto](docs/PROJETO.md) e o [histórico de alterações](HISTORICO_DE_ALTERACOES.md).
+
+O Playmuth é distribuído sob a licença [GPL-3.0-or-later](LICENSE). As licenças de terceiros estão na pasta `licenses` do pacote. O código-fonte está neste repositório e também acompanha cada release.
