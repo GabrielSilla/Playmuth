@@ -247,6 +247,15 @@ constexpr size_t CsLockCount=8,CsRecursion=12,CsOwner=16,CsWaiters=24,CsSpin=32;
 struct Bucket {std::mutex lock;std::condition_variable freed;std::atomic<unsigned> sleepers{0};};
 Bucket buckets[64];
 Bucket& bucketOf(void* section){return buckets[(reinterpret_cast<uintptr_t>(section)>>4)%64];}
+// A section's waiters each sleep on a condition of their own, listed in the
+// section's bucket, and LeaveCriticalSection wakes the oldest one, as Windows
+// does (title 1.63: waking every sleeper of the bucket, for any section, sent
+// the game's audio threads all at once at each release; Enter averaged 130 us).
+struct SectionSleeper {std::condition_variable wake;const void* section=nullptr;bool woken=false;};
+struct SectionBucket {std::mutex lock;std::vector<SectionSleeper*> sleepers;};
+SectionBucket sectionBuckets[64];
+SectionBucket& sectionBucketOf(void* section){return sectionBuckets[(reinterpret_cast<uintptr_t>(section)>>4)%64];}
+thread_local SectionSleeper* ownSectionSleeper=nullptr;
 uint64_t* ownerOf(void* section){return reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(section)+CsOwner);}
 uint64_t* waitersOf(void* section){return reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(section)+CsWaiters);}
 int32_t* recursionOf(void* section){return reinterpret_cast<int32_t*>(static_cast<uint8_t*>(section)+CsRecursion);}
@@ -274,12 +283,15 @@ extern "C" void win_EnterCriticalSection(void* section) {
         if(claim(section,me)){entered(section);return;}
         __builtin_ia32_pause();
     }
-    auto& bucket=bucketOf(section);
+    auto& bucket=sectionBucketOf(section);
+    SectionSleeper& sleeper=ownSectionSleeper?*ownSectionSleeper:*(ownSectionSleeper=new SectionSleeper);
     std::unique_lock<std::mutex> guard(bucket.lock);
     __atomic_fetch_add(waitersOf(section),1,__ATOMIC_SEQ_CST);
+    sleeper.section=section;bucket.sleepers.push_back(&sleeper);
     auto reportAt=std::chrono::steady_clock::now()+std::chrono::seconds(10);bool reported=false;
     while(!claim(section,me)) {
-        bucket.freed.wait_for(guard,std::chrono::milliseconds(100));
+        sleeper.woken=false;   // a wake that lost the section to another thread: wait for the next
+        sleeper.wake.wait_for(guard,std::chrono::milliseconds(100));
         if(azimuth::runStopping()) {
             __atomic_fetch_sub(waitersOf(section),1,__ATOMIC_SEQ_CST);
             guard.unlock();azimuth::leaveIfStopping();guard.lock();
@@ -295,6 +307,7 @@ extern "C" void win_EnterCriticalSection(void* section) {
             }
         }
     }
+    bucket.sleepers.erase(std::find(bucket.sleepers.begin(),bucket.sleepers.end(),&sleeper));
     __atomic_fetch_sub(waitersOf(section),1,__ATOMIC_SEQ_CST);
     guard.unlock();
     entered(section);
@@ -315,9 +328,17 @@ extern "C" void win_LeaveCriticalSection(void* section) {
     write<int32_t>(static_cast<uint8_t*>(section)+CsLockCount,-1);
     __atomic_store_n(ownerOf(section),0,__ATOMIC_SEQ_CST);
     if(__atomic_load_n(waitersOf(section),__ATOMIC_SEQ_CST)) {
-        auto& bucket=bucketOf(section);
-        std::lock_guard<std::mutex> guard(bucket.lock);
-        bucket.freed.notify_all();
+        auto& bucket=sectionBucketOf(section);
+        std::condition_variable* chosen=nullptr;
+        {
+            std::lock_guard<std::mutex> guard(bucket.lock);
+            for(auto sleeper:bucket.sleepers)
+                if(sleeper->section==section) {
+                    if(!sleeper->woken){sleeper->woken=true;chosen=&sleeper->wake;}
+                    break;
+                }
+        }
+        if(chosen)chosen->notify_one();   // outside the lock the waiter takes on waking
     }
 }
 extern "C" void win_DeleteCriticalSection(void* section){std::memset(section,0,40);}
@@ -352,7 +373,7 @@ template<class Attempt>void srwWait(void* lock,Attempt attempt) {
 void srwWake(void* lock) {
     auto& bucket=bucketOf(lock);
     if(!bucket.sleepers.load())return;
-    std::lock_guard<std::mutex> guard(bucket.lock);
+    {std::lock_guard<std::mutex> guard(bucket.lock);}   // a sleeper between its attempt and its wait gets there first
     bucket.freed.notify_all();
 }
 }
