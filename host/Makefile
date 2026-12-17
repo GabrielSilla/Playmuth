@@ -222,3 +222,12 @@ build/linux/ucrt-test: tests/UcrtTest.cpp $(filter-out src/main.cpp,$(SOURCES)) 
 test-ucrt: build/linux/ucrt-test
 	./build/linux/ucrt-test
 .PHONY: test-ucrt
+
+# XAudio2: submix voices, sends and output matrices, packed structures
+build/linux/xaudio2-test: tests/XAudio2Test.cpp $(filter-out src/main.cpp,$(SOURCES)) $(HEADERS) $(ABI_LINUX)
+	mkdir -p build/linux
+	c++ $(CXXFLAGS) -o $@ tests/XAudio2Test.cpp $(filter-out src/main.cpp,$(SOURCES)) $(ABI_LINUX) -lpthread -ldl -Wl,--wrap=win_CreateThread
+
+test-xaudio2: build/linux/xaudio2-test
+	./build/linux/xaudio2-test
+.PHONY: test-xaudio2

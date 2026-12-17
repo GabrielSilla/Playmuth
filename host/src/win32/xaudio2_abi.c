@@ -85,6 +85,7 @@ const void* const guestXAudio2SourceVtable[XAudio2SourceSlots]={
 // IXAudio2MasteringVoice
 METHOD(GetChannelMask,int32_t,(void* self,uint32_t* mask),(self,mask))
 const void* const guestXAudio2MasterVtable[XAudio2MasterSlots]={VOICE,(const void*)&ms_GetChannelMask};
+const void* const guestXAudio2SubmixVtable[XAudio2SubmixSlots]={VOICE};
 
 // The XAudio2 thread: an engine thread (made by CreateThread) running the host's mixer.
 uint32_t xaudio_ThreadMain(void* parameter);
