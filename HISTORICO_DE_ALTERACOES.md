@@ -1,5 +1,15 @@
 # Histórico de alterações — Azimuth_PS5
 
+## 17/12/2026 — título 1.64: áudio da intro e da tela de título
+
+Os vídeos de intro, a tela de título e alguns trechos do Azimuth ficavam sem som. O motor monta a voz principal como voz de mastering ligada a um submix de 8 canais, e o host recusava `CreateSubmixVoice`, o que deixava mudo todo o caminho do XAudio2. Vem do [PR 10](https://github.com/GabrielSilla/Playmuth/pull/10) de lyonhrt, testado no console em Forza Horizon 2.
+- **XAudio2** (`host/src/win32/XAudio2.cpp`): submix voices com sends e matrizes de saída por destino, misturados por etapa. O motor mistura desde a criação, sem esperar `StartEngine`. `XAUDIO2_BUFFER` (44 bytes, `pContext` em 36) e `XAUDIO2_VOICE_STATE` (20 bytes) são lidos com o empacotamento do `xaudio2.h`; antes o `pContext` era lido no lugar errado. O 7.1 e o quad viram estéreo mantendo centro e traseiras a −3 dB.
+- **Esperas** (`Threads.cpp`, `Kernel32.cpp`): com o XAudio2 ativo, as threads de áudio do Azimuth se sinalizam milhares de vezes por segundo, e o lock único de todos os objetos de espera derrubava o jogo para 25 fps. Agora eventos e semáforos usam 64 locks escolhidos pelo endereço, e `WakeConditionVariable`, a saída de critical section e `WakeByAddressSingle` acordam uma thread só, como no Windows.
+- **Mixer ocioso:** depois de 2 s sem nenhuma voz tocando, o mixer faz um passo a cada 100 ms em vez de 100 por segundo, o que poupa as threads de áudio do jogo. Ele não para de vez porque um jogo que só manda áudio dentro dos callbacks do passo ficaria mudo para sempre.
+- **Correções sobre o PR:** quem sinaliza não lê mais o estado da thread que espera depois de soltar o lock (podia derrubar o jogo); os objetos de espera de cada thread são reaproveitados pelas threads seguintes em vez de vazar (`PerThread.h`); uma thread que sai no encerramento deixa a lista de espera antes do `longjmp`; um submix só manda para uma etapa posterior.
+
+Build PS5 aprovado e validado no console. Pacote `title/dist/Playmuth-1.64.zip`, contentVersion `01.000.164`.
+
 ## 09/12/2026 — título 1.63: vibração do DualSense
 
 O DualSense não vibrava nos jogos, embora o motor do jogo chamasse a vibração normalmente (relatado e testado no console em Forza Horizon 2 na [issue 3](https://github.com/GabrielSilla/Playmuth/issues/3)).

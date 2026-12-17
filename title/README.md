@@ -1,4 +1,6 @@
-# Playmuth (Azimuth_PS5 como título) — 1.63
+# Playmuth (Azimuth_PS5 como título) — 1.64
+
+**Build 1.64 (17/12/2026):** áudio da intro e da tela de título: o XAudio2 do host passa a ter submix voices (a voz principal do Azimuth é um submix de 8 canais) e mistura desde a criação do motor; a espera entre threads usa 64 locks por endereço e acorda uma thread por vez, como no Windows. Vem do PR 10 de lyonhrt, com correções do nosso lado (uma corrida que podia derrubar o jogo, o mixer ocioso em ritmo lento em vez de parado, objetos de espera reaproveitados entre threads). Pacote `dist/Playmuth-1.64.zip`.
 
 **Build 1.63 (09/12/2026):** vibração do DualSense: o controle passa para o modo de vibração compatível (`scePadSetVibrationMode` modo 2) assim que é aberto, como proposto e testado na issue 3. Pacote `dist/Playmuth-1.63.zip`.
 
