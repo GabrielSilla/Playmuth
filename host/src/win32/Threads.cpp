@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <vector>
 #include <pthread.h>
@@ -42,33 +43,58 @@ Clock::time_point deadlineAfter(uint32_t milliseconds) {
     return milliseconds==Infinite?Clock::time_point::max():Clock::now()+std::chrono::milliseconds(milliseconds);
 }
 
-// Waitable objects share one lock: a wait for several objects is a predicate
-// over all of them. Each waiting thread sleeps on a condition of its own and
-// lists the objects it waits for, and a signal wakes only the threads waiting
-// for that object (title 1.19: one condition for the whole process woke every
-// waiting thread, about a hundred, on each of tens of thousands of SetEvent
-// per second; the game's job workers starved, a job the loading fiber waited
-// for took several frames, and the game's state script ran ahead of the
-// loading into a crash). One condition per thread, not per object: on the
-// console each is a kernel object from a small pool.
-std::mutex waitLock;
-struct Waiter {std::condition_variable wake;std::vector<const Object*> objects;bool any=false;};
-std::vector<Waiter*> waiters;   // under waitLock
-thread_local Waiter* ownWaiter=nullptr;
-// Registers the calling thread as waiting for these objects until the scope ends. Under waitLock.
-struct Waiting {
-    Waiter& waiter;
-    Waiting(std::vector<const Object*> objects,bool any):waiter(ownWaiter?*ownWaiter:*(ownWaiter=new Waiter)) {
-        waiter.objects=std::move(objects);waiter.any=any;waiters.push_back(&waiter);
+// A waitable object is guarded by one of 64 locks chosen by its address, and a
+// wait for several objects takes their locks in a fixed order (title 1.63: one
+// lock for every object made Azimuth's audio workers, signalling each other a
+// few thousand times a second, queue behind the game's own waits; SetEvent
+// averaged 0.67 ms and the game fell to 25 fps). Each waiting thread sleeps on
+// a condition of its own and lists the objects it waits for, and a signal
+// wakes only the threads waiting for that object (title 1.19: one condition
+// for the whole process woke every waiting thread, about a hundred, on each of
+// tens of thousands of SetEvent per second). One condition per thread, not per
+// object: on the console each is a kernel object from a small pool.
+struct Waiter {
+    std::condition_variable wake;                       // a wait under one lock
+    std::unique_ptr<std::condition_variable_any> wakeAll;   // a wait under several
+    std::vector<const Object*> objects;bool several=false;
+    void notify(){if(several)wakeAll->notify_one();else wake.notify_one();}
+};
+struct WaitStripe {std::mutex lock;std::vector<Waiter*> waiters;};
+WaitStripe waitStripes[64];
+WaitStripe& stripeOf(const void* object) {
+    auto a=reinterpret_cast<uintptr_t>(object);
+    return waitStripes[((a>>4)^(a>>10))%64];
+}
+std::mutex& lockOf(const void* object){return stripeOf(object).lock;}
+// The locks of a wait's objects, distinct and in address order, as one lock.
+struct StripeLocks {
+    WaitStripe* stripes[64];size_t count=0;
+    template<class Objects>explicit StripeLocks(const Objects& objects) {
+        for(auto const& o:objects)stripes[count++]=&stripeOf(o.get());
+        std::sort(stripes,stripes+count);count=size_t(std::unique(stripes,stripes+count)-stripes);
     }
-    ~Waiting(){waiters.erase(std::find(waiters.begin(),waiters.end(),&waiter));}
+    void lock(){for(size_t n=0;n<count;++n)stripes[n]->lock.lock();}
+    void unlock(){for(size_t n=count;n-->0;)stripes[n]->lock.unlock();}
+};
+thread_local Waiter* ownWaiter=nullptr;
+// Registers the calling thread as waiting for these objects until the scope
+// ends, under the locks of their stripes.
+struct Waiting {
+    Waiter& waiter;WaitStripe* const* stripes;size_t count;
+    Waiting(std::vector<const Object*> objects,WaitStripe* const* in,size_t n)
+        :waiter(ownWaiter?*ownWaiter:*(ownWaiter=new Waiter)),stripes(in),count(n) {
+        waiter.objects=std::move(objects);waiter.several=count>1;
+        if(waiter.several&&!waiter.wakeAll)waiter.wakeAll=std::make_unique<std::condition_variable_any>();
+        for(size_t k=0;k<count;++k)stripes[k]->waiters.push_back(&waiter);
+    }
+    ~Waiting(){for(size_t k=0;k<count;++k){auto& w=stripes[k]->waiters;w.erase(std::find(w.begin(),w.end(),&waiter));}}
 };
 struct Waitable:Object {
     std::string origin;   // who created it (thread and code addresses), for the long-wait report
-    virtual bool signaled(Clock::time_point){return false;}   // under waitLock
+    virtual bool signaled(Clock::time_point){return false;}   // under lockOf(this)
     virtual void consume(){}                                // an auto-reset object is taken
     virtual Clock::time_point due(){return Clock::time_point::max();}
-    virtual std::string describe(){return "objeto";}       // under waitLock
+    virtual std::string describe(){return "objeto";}       // under lockOf(this)
 };
 std::string originHere(){return "thread "+std::to_string(azimuth::currentGuestThreadId())+","+codeCallers();}
 struct Event:Waitable {
@@ -123,7 +149,8 @@ uint32_t waitFor(const Objects& objects,bool all,uint32_t milliseconds) {
     // (title 0.86: the game's main thread waited forever with no other sign).
     constexpr auto LongWait=std::chrono::seconds(10);
     auto reportAt=Clock::now()+LongWait;bool reported=false;
-    std::unique_lock<std::mutex> lock(waitLock);
+    StripeLocks held(objects);
+    std::unique_lock<StripeLocks> lock(held);
     for(;;) {
         auto now=Clock::now();
         if(!reported&&now>=reportAt&&deadline>now) {
@@ -152,18 +179,30 @@ uint32_t waitFor(const Objects& objects,bool all,uint32_t milliseconds) {
         std::vector<const Object*> watched;
         watched.reserve(objects.size());
         for(auto const& o:objects)watched.push_back(o.get());
-        Waiting waiting(std::move(watched),false);
-        waiting.waiter.wake.wait_until(lock,wake);
+        Waiting waiting(std::move(watched),held.stripes,held.count);
+        if(waiting.waiter.several)waiting.waiter.wakeAll->wait_until(lock,wake);
+        else {
+            std::unique_lock<std::mutex> one(held.stripes[0]->lock,std::adopt_lock);
+            waiting.waiter.wake.wait_until(one,wake);
+            one.release();
+        }
     }
 }
-// Wakes the threads waiting for this object (every waiting thread when null).
-void notifyWaitersLocked(const Object* changed=nullptr) {
-    for(auto waiter:waiters)
-        if(!changed||waiter->any||std::find(waiter->objects.begin(),waiter->objects.end(),changed)!=waiter->objects.end())
-            waiter->wake.notify_one();
+// The waiters a signal wakes, notified once the object's lock is released (a
+// waiter woken under it would only block on it again). Declared before that lock.
+struct Wakeups {
+    Waiter* list[32];size_t count=0;
+    void add(Waiter* waiter){if(count<32)list[count++]=waiter;else waiter->notify();}
+    ~Wakeups(){for(size_t n=0;n<count;++n)list[n]->notify();}
+};
+// Collects the threads waiting for this object, under lockOf(changed).
+void notifyWaitersLocked(const Object* changed,Wakeups& wakeups) {
+    for(auto waiter:stripeOf(changed).waiters)
+        if(std::find(waiter->objects.begin(),waiter->objects.end(),changed)!=waiter->objects.end())wakeups.add(waiter);
 }
-void notifyWaiters(const Object* changed=nullptr) {
-    std::lock_guard<std::mutex> lock(waitLock);notifyWaitersLocked(changed);
+// Wakes every waiting thread (the run is stopping).
+void notifyAllWaiters() {
+    for(auto& stripe:waitStripes){std::lock_guard<std::mutex> lock(stripe.lock);for(auto waiter:stripe.waiters)waiter->notify();}
 }
 // Sleeps in slices, leaving early if the run stops.
 void sleepFor(uint32_t milliseconds) {
@@ -189,8 +228,9 @@ void* hostThreadMain(void* argument) {
         });
     }catch(std::exception const& e){log(std::string("Thread do motor nao iniciada: ")+e.what());}
     {
-        std::lock_guard<std::mutex> lock(waitLock);
-        self->finished=true;self->code=outcome.code;notifyWaitersLocked(self.get());
+        Wakeups wakeups;
+        std::lock_guard<std::mutex> lock(lockOf(self.get()));
+        self->finished=true;self->code=outcome.code;notifyWaitersLocked(self.get(),wakeups);
     }
     if(!azimuth::runStopping())
         log("Thread do motor "+std::to_string(self->id)+" encerrada: codigo="+std::to_string(outcome.code)+
@@ -220,16 +260,18 @@ std::shared_ptr<Thread> newThread() {
 }
 
 namespace azimuth::win32 {
-void wakeWaiters(){notifyWaiters();}
+void wakeWaiters(){notifyAllWaiters();}
 void* hostEvent(){auto event=std::make_shared<Event>();event->manual=true;return addHandle(event);}
 void setHostEvent(void* handle,bool set) {
     auto event=std::dynamic_pointer_cast<Event>(findHandle(handle));if(!event)return;
-    std::lock_guard<std::mutex> lock(waitLock);event->set=set;
-    if(set)notifyWaitersLocked(event.get());
+    Wakeups wakeups;
+    std::lock_guard<std::mutex> lock(lockOf(event.get()));event->set=set;
+    if(set)notifyWaitersLocked(event.get(),wakeups);
 }
 bool hostEventSet(void* handle) {
     auto event=std::dynamic_pointer_cast<Event>(findHandle(handle));
-    std::lock_guard<std::mutex> lock(waitLock);return event&&event->set;
+    if(!event)return false;
+    std::lock_guard<std::mutex> lock(lockOf(event.get()));return event->set;
 }
 }
 
@@ -322,7 +364,7 @@ extern "C" int32_t win_NtQueryInformationThread(void* handle,uint32_t kind,void*
     if(kind!=0){log("NtQueryInformationThread: classe "+std::to_string(kind)+" ainda sem implementacao");return InvalidInfoClass;}
     if(size<48||!information)return LengthMismatch;
     uint8_t out[48]{};
-    uint32_t status;{std::lock_guard<std::mutex> lock(waitLock);status=thread->finished?thread->code:StillActive;}
+    uint32_t status;{std::lock_guard<std::mutex> lock(lockOf(thread.get()));status=thread->finished?thread->code:StillActive;}
     void* teb=azimuth::guestThreadTeb(thread->id);
     uint64_t process=win_GetCurrentProcessId(),id=thread->id,affinity=~uint64_t(0);int32_t priority=8;
     std::memcpy(out,&status,4);std::memcpy(out+8,&teb,8);std::memcpy(out+16,&process,8);std::memcpy(out+24,&id,8);
@@ -360,7 +402,7 @@ extern "C" void win_FreeLibraryAndExitThread(void*,uint32_t code){azimuth::exitG
 extern "C" int32_t win_GetExitCodeThread(void* handle,uint32_t* code) {
     auto thread=std::dynamic_pointer_cast<Thread>(resolveHandle(handle));
     if(!thread||!code){setLastError(ErrorInvalidHandle);return 0;}
-    std::lock_guard<std::mutex> lock(waitLock);*code=thread->finished?thread->code:StillActive;return 1;
+    std::lock_guard<std::mutex> lock(lockOf(thread.get()));*code=thread->finished?thread->code:StillActive;return 1;
 }
 extern "C" uint32_t win_GetThreadId(void* handle) {
     auto thread=std::dynamic_pointer_cast<Thread>(resolveHandle(handle));
@@ -464,8 +506,9 @@ extern "C" void* win_CreateEventW(void*,int32_t manualReset,int32_t initialState
 extern "C" int32_t win_SetEvent(void* handle) {
     auto event=std::dynamic_pointer_cast<Event>(findHandle(handle));
     if(!event){setLastError(ErrorInvalidHandle);return 0;}
-    std::lock_guard<std::mutex> lock(waitLock);event->set=true;
-    notifyWaitersLocked(event.get());return 1;
+    Wakeups wakeups;
+    std::lock_guard<std::mutex> lock(lockOf(event.get()));event->set=true;
+    notifyWaitersLocked(event.get(),wakeups);return 1;
 }
 extern "C" void* win_CreateWaitableTimerExW(void*,const uint16_t*,uint32_t flags,uint32_t) {
     constexpr uint32_t ManualReset=0x1;
@@ -483,8 +526,9 @@ extern "C" int32_t win_SetWaitableTimerEx(void* handle,const int64_t* due,int32_
         int64_t now;win_GetSystemTimeAsFileTime(&now);
         at=Clock::now()+std::chrono::microseconds(*due>now?(*due-now)/10:0);
     }
-    std::lock_guard<std::mutex> lock(waitLock);timer->set=false;timer->at=at;timer->period=std::chrono::milliseconds(period>0?period:0);
-    notifyWaitersLocked(timer.get());return 1;
+    Wakeups wakeups;
+    std::lock_guard<std::mutex> lock(lockOf(timer.get()));timer->set=false;timer->at=at;timer->period=std::chrono::milliseconds(period>0?period:0);
+    notifyWaitersLocked(timer.get(),wakeups);return 1;
 }
 extern "C" int32_t win_SetWaitableTimer(void* handle,const int64_t* due,int32_t period,void* completion,void* argument,int32_t) {
     return win_SetWaitableTimerEx(handle,due,period,completion,argument,nullptr,0);
@@ -492,29 +536,34 @@ extern "C" int32_t win_SetWaitableTimer(void* handle,const int64_t* due,int32_t 
 extern "C" int32_t win_CancelWaitableTimer(void* handle) {
     auto timer=std::dynamic_pointer_cast<Timer>(findHandle(handle));
     if(!timer){setLastError(ErrorInvalidHandle);return 0;}
-    std::lock_guard<std::mutex> lock(waitLock);timer->at=Clock::time_point::max();return 1;
+    std::lock_guard<std::mutex> lock(lockOf(timer.get()));timer->at=Clock::time_point::max();return 1;
 }
 
 // ---- Condition variables, one-time initialization, WaitOnAddress -------
 namespace {
-// CONDITION_VARIABLE is one pointer-sized word, zero when initialized. Since
-// title 1.14 the word is a generation count, changed under one of 64 shared
-// mutex and condition pairs chosen by its address, with no kernel object per
-// variable (a mutex and condition each, never freed, drew on libkernel's
-// internal pool). A wake wakes every sleeper of the pair, which Windows allows.
-// A wake with no sleeper on the pair changes the word only (title 1.26: an
-// engine thread woke a variable nobody slept on thousands of times a second,
-// each paying the pair's lock and a notify, ~6.5 us).
-struct Condition {std::mutex lock;std::condition_variable changed;std::atomic<uint32_t> sleepers{0};};
+// CONDITION_VARIABLE is one pointer-sized word, zero when initialized, and no
+// kernel object: a sleeper waits on a condition of its own (one per thread),
+// listed under one of 64 shared mutexes chosen by the variable's address, and
+// WakeConditionVariable wakes the oldest sleeper of that variable, as on
+// Windows (title 1.63: waking every sleeper sent the game's audio workers all
+// at once after each job, to fight over its lock). A wake with no sleeper on
+// the pair costs one atomic read (title 1.26: an engine thread woke a
+// variable nobody slept on thousands of times a second).
+struct CvSleeper {std::condition_variable wake;const void* variable=nullptr;bool woken=false;};
+struct Condition {std::mutex lock;std::vector<CvSleeper*> sleepers;std::atomic<uint32_t> count{0};};
 Condition conditions[64];
-Condition* condition(void* variable){return &conditions[(reinterpret_cast<uintptr_t>(variable)>>3)%64];}
-uint64_t& generationOf(void* variable){return *static_cast<uint64_t*>(variable);}
+Condition* condition(const void* variable){return &conditions[(reinterpret_cast<uintptr_t>(variable)>>3)%64];}
+thread_local CvSleeper* ownSleeper=nullptr;
 std::mutex onceLock;std::condition_variable onceChanged;
-// WaitOnAddress sleeps on one of 64 pairs chosen by the address, and a wake
-// wakes that pair only (title 1.19: one pair for the process woke every
-// waiter on each of 100 000 WakeByAddressSingle per second).
-struct AddressBucket {std::mutex lock;std::condition_variable changed;std::atomic<uint32_t> sleepers{0};};
+// WaitOnAddress sleeps on a condition of its own, listed under one of 64
+// mutexes chosen by the address; WakeByAddressSingle wakes the oldest sleeper
+// of that address and WakeByAddressAll each of them (title 1.19: one pair for
+// the process woke every waiter on each of 100 000 WakeByAddressSingle per
+// second; title 1.63: a bucket's condition still woke every address in it).
+struct AddressSleeper {std::condition_variable wake;const void* address=nullptr;bool woken=false;};
+struct AddressBucket {std::mutex lock;std::vector<AddressSleeper*> list;std::atomic<uint32_t> sleepers{0};};
 AddressBucket addressBuckets[64];
+thread_local AddressSleeper* ownAddressSleeper=nullptr;
 AddressBucket& bucketOf(const void* address){return addressBuckets[(reinterpret_cast<uintptr_t>(address)>>3)%64];}
 }
 // The sleeper counted before it reads the word, and a waker changes the word
@@ -525,32 +574,44 @@ struct Sleeping {
     explicit Sleeping(std::atomic<uint32_t>& c):count(c){count.fetch_add(1,std::memory_order_seq_cst);}
     ~Sleeping(){count.fetch_sub(1,std::memory_order_seq_cst);}
 };
-uint64_t loadGeneration(void* variable){return __atomic_load_n(&generationOf(variable),__ATOMIC_SEQ_CST);}
+// Sleeps on `variable` once `release` has let go of the caller's lock; true
+// when woken. Listed before the release: a wake after it always finds us.
+template<class Release>bool sleepOn(void* variable,uint32_t milliseconds,Release release) {
+    auto c=condition(variable);auto deadline=deadlineAfter(milliseconds);
+    CvSleeper& me=ownSleeper?*ownSleeper:*(ownSleeper=new CvSleeper);
+    std::unique_lock<std::mutex> lock(c->lock);
+    me.variable=variable;me.woken=false;c->sleepers.push_back(&me);c->count.fetch_add(1,std::memory_order_seq_cst);
+    release();
+    while(!me.woken&&!azimuth::runStopping()&&Clock::now()<deadline)
+        me.wake.wait_until(lock,std::min(deadline,Clock::now()+Slice));
+    c->sleepers.erase(std::find(c->sleepers.begin(),c->sleepers.end(),&me));c->count.fetch_sub(1,std::memory_order_seq_cst);
+    return me.woken;
+}
+void wakeSleepers(void* variable,bool all) {
+    auto c=condition(variable);
+    if(!c->count.load(std::memory_order_seq_cst))return;
+    std::condition_variable* woken[32];size_t count=0;
+    {
+        std::lock_guard<std::mutex> lock(c->lock);
+        for(auto sleeper:c->sleepers)
+            if(sleeper->variable==variable&&!sleeper->woken) {
+                sleeper->woken=true;
+                if(count<32)woken[count++]=&sleeper->wake;else sleeper->wake.notify_one();
+                if(!all)break;
+            }
+    }
+    for(size_t n=0;n<count;++n)woken[n]->notify_one();   // outside the lock the sleeper takes on waking
+}
 extern "C" int32_t win_SleepConditionVariableSRW(void* variable,void* srw,uint32_t milliseconds,uint32_t flags) {
     constexpr uint32_t Shared=0x1;
-    auto c=condition(variable);auto deadline=deadlineAfter(milliseconds);bool woken=false;
-    {
-        std::unique_lock<std::mutex> lock(c->lock);Sleeping sleeping(c->sleepers);auto generation=loadGeneration(variable);
-        if(flags&Shared)win_ReleaseSRWLockShared(srw);else win_ReleaseSRWLockExclusive(srw);
-        for(;;) {
-            if(loadGeneration(variable)!=generation){woken=true;break;}
-            if(azimuth::runStopping()||Clock::now()>=deadline)break;
-            c->changed.wait_until(lock,std::min(deadline,Clock::now()+Slice));
-        }
-    }
+    bool woken=sleepOn(variable,milliseconds,[&]{if(flags&Shared)win_ReleaseSRWLockShared(srw);else win_ReleaseSRWLockExclusive(srw);});
     azimuth::leaveIfStopping();
     if(flags&Shared)win_AcquireSRWLockShared(srw);else win_AcquireSRWLockExclusive(srw);
     if(!woken){setLastError(ErrorTimeout);return 0;}
     return 1;
 }
-extern "C" void win_WakeConditionVariable(void* variable) {
-    auto c=condition(variable);
-    __atomic_add_fetch(&generationOf(variable),1,__ATOMIC_SEQ_CST);
-    if(!c->sleepers.load(std::memory_order_seq_cst))return;
-    {std::lock_guard<std::mutex> lock(c->lock);}   // a sleeper between its check and its wait gets there first
-    c->changed.notify_all();
-}
-extern "C" void win_WakeAllConditionVariable(void* variable){win_WakeConditionVariable(variable);}
+extern "C" void win_WakeConditionVariable(void* variable){wakeSleepers(variable,false);}
+extern "C" void win_WakeAllConditionVariable(void* variable){wakeSleepers(variable,true);}
 // INIT_ONCE: one pointer. 0 = not started, 1 = in progress, otherwise the
 // context with bit 1 set (the low two bits are Windows' state bits).
 extern "C" int32_t win_InitOnceBeginInitialize(void* once,uint32_t flags,int32_t* pending,void** context) {
@@ -580,23 +641,39 @@ extern "C" int32_t win_WaitOnAddress(void* address,void* compare,uint64_t size,u
     if(!address||!compare||(size!=1&&size!=2&&size!=4&&size!=8)){setLastError(ErrorInvalidParameter);return 0;}
     auto deadline=deadlineAfter(milliseconds);
     auto& bucket=bucketOf(address);
+    AddressSleeper& me=ownAddressSleeper?*ownAddressSleeper:*(ownAddressSleeper=new AddressSleeper);
     std::unique_lock<std::mutex> lock(bucket.lock);
     Sleeping sleeping(bucket.sleepers);
+    me.address=address;me.woken=false;bucket.list.push_back(&me);
+    struct Unlist{AddressBucket& b;AddressSleeper& s;~Unlist(){b.list.erase(std::find(b.list.begin(),b.list.end(),&s));}} unlist{bucket,me};
     while(std::memcmp(address,compare,size)==0) {
         if(azimuth::runStopping()){lock.unlock();azimuth::leaveIfStopping();lock.lock();}
         if(Clock::now()>=deadline){setLastError(ErrorTimeout);return 0;}
-        bucket.changed.wait_until(lock,std::min(deadline,Clock::now()+Slice));
+        me.woken=false;
+        me.wake.wait_until(lock,std::min(deadline,Clock::now()+Slice));
     }
     return 1;
 }
-extern "C" void win_WakeByAddressSingle(void* address){
+namespace {
+// The waiter counts itself before it reads memory: with no waiter, no lock.
+void wakeAddress(const void* address,bool all) {
     auto& bucket=bucketOf(address);
-    // Waiter registers before checking memory; no notification is needed if
-    // no waiter exists. Keep the bucket lock to bridge predicate-check/wait.
     if(!bucket.sleepers.load(std::memory_order_seq_cst))return;
-    std::lock_guard<std::mutex> lock(bucket.lock);bucket.changed.notify_all();
+    std::condition_variable* woken[32];size_t count=0;
+    {
+        std::lock_guard<std::mutex> lock(bucket.lock);
+        for(auto sleeper:bucket.list)
+            if(sleeper->address==address&&!sleeper->woken) {
+                sleeper->woken=true;
+                if(count<32)woken[count++]=&sleeper->wake;else sleeper->wake.notify_one();
+                if(!all)break;
+            }
+    }
+    for(size_t n=0;n<count;++n)woken[n]->notify_one();
 }
-extern "C" void win_WakeByAddressAll(void* address){win_WakeByAddressSingle(address);}
+}
+extern "C" void win_WakeByAddressSingle(void* address){wakeAddress(address,false);}
+extern "C" void win_WakeByAddressAll(void* address){wakeAddress(address,true);}
 
 // ---- Thread pool, system information -----------------------------------
 // Each simple callback runs on an engine thread of its own.
@@ -693,9 +770,10 @@ extern "C" int32_t win_ReleaseMutex(void* handle) {
     auto mutex=std::dynamic_pointer_cast<Mutex>(findHandle(handle));
     if(!mutex){setLastError(ErrorInvalidHandle);return 0;}
     {
-        std::lock_guard<std::mutex> lock(waitLock);
+        Wakeups wakeups;
+        std::lock_guard<std::mutex> lock(lockOf(mutex.get()));
         if(mutex->owner!=win_GetCurrentThreadId()){setLastError(ErrorNotOwner);return 0;}
-        if(--mutex->depth==0){mutex->owner=0;notifyWaitersLocked(mutex.get());}
+        if(--mutex->depth==0){mutex->owner=0;notifyWaitersLocked(mutex.get(),wakeups);}
     }
     return 1;
 }
@@ -706,7 +784,7 @@ extern "C" void* win_CreateEventExW(void* attributes,const uint16_t* name,uint32
 extern "C" int32_t win_ResetEvent(void* handle) {
     auto event=std::dynamic_pointer_cast<Event>(findHandle(handle));
     if(!event){setLastError(ErrorInvalidHandle);return 0;}
-    std::lock_guard<std::mutex> lock(waitLock);event->set=false;return 1;
+    std::lock_guard<std::mutex> lock(lockOf(event.get()));event->set=false;return 1;
 }
 extern "C" uint32_t win_WaitForMultipleObjectsEx(uint32_t count,void* const* handles,int32_t all,uint32_t milliseconds,int32_t) {
     return win_WaitForMultipleObjects(count,handles,all,milliseconds);
@@ -726,26 +804,18 @@ extern "C" int32_t win_ReleaseSemaphore(void* handle,int32_t release,int32_t* pr
     auto semaphore=std::dynamic_pointer_cast<Semaphore>(findHandle(handle));
     if(!semaphore){setLastError(ErrorInvalidHandle);return 0;}
     {
-        std::lock_guard<std::mutex> lock(waitLock);
+        Wakeups wakeups;
+        std::lock_guard<std::mutex> lock(lockOf(semaphore.get()));
         if(release<=0||semaphore->count>semaphore->maximum-release){setLastError(release<=0?ErrorInvalidParameter:ErrorTooManyPosts);return 0;}
         if(previous)*previous=semaphore->count;
-        semaphore->count+=release;notifyWaitersLocked(semaphore.get());
+        semaphore->count+=release;notifyWaitersLocked(semaphore.get(),wakeups);
     }
     return 1;
 }
 extern "C" void win_InitializeConditionVariable(void* variable){*static_cast<void**>(variable)=nullptr;}
 // As SleepConditionVariableSRW, over a critical section held once.
 extern "C" int32_t win_SleepConditionVariableCS(void* variable,void* section,uint32_t milliseconds) {
-    auto c=condition(variable);auto deadline=deadlineAfter(milliseconds);bool woken=false;
-    {
-        std::unique_lock<std::mutex> lock(c->lock);Sleeping sleeping(c->sleepers);auto generation=loadGeneration(variable);
-        win_LeaveCriticalSection(section);
-        for(;;) {
-            if(loadGeneration(variable)!=generation){woken=true;break;}
-            if(azimuth::runStopping()||Clock::now()>=deadline)break;
-            c->changed.wait_until(lock,std::min(deadline,Clock::now()+Slice));
-        }
-    }
+    bool woken=sleepOn(variable,milliseconds,[&]{win_LeaveCriticalSection(section);});
     azimuth::leaveIfStopping();
     win_EnterCriticalSection(section);
     if(!woken){setLastError(ErrorTimeout);return 0;}
@@ -791,8 +861,9 @@ extern "C" void* win_CreateIoCompletionPort(void* file,void* existing,uint64_t k
 extern "C" int32_t win_PostQueuedCompletionStatus(void* handle,uint32_t bytes,uint64_t key,void* overlapped) {
     auto port=std::dynamic_pointer_cast<CompletionPort>(findHandle(handle));
     if(!port){setLastError(ErrorInvalidHandle);return 0;}
-    std::lock_guard<std::mutex> lock(waitLock);port->packets.push_back({bytes,key,overlapped});
-    notifyWaitersLocked(port.get());return 1;
+    Wakeups wakeups;
+    std::lock_guard<std::mutex> lock(lockOf(port.get()));port->packets.push_back({bytes,key,overlapped});
+    notifyWaitersLocked(port.get(),wakeups);return 1;
 }
 extern "C" int32_t win_GetQueuedCompletionStatus(void* handle,uint32_t* bytes,uint64_t* key,void** overlapped,uint32_t milliseconds) {
     if(bytes)*bytes=0;
@@ -801,7 +872,8 @@ extern "C" int32_t win_GetQueuedCompletionStatus(void* handle,uint32_t* bytes,ui
     auto port=std::dynamic_pointer_cast<CompletionPort>(findHandle(handle));
     if(!port){sleepFor(milliseconds);setLastError(WaitTimeout);return 0;}
     auto deadline=deadlineAfter(milliseconds);
-    std::unique_lock<std::mutex> lock(waitLock);
+    WaitStripe* stripe=&stripeOf(port.get());
+    std::unique_lock<std::mutex> lock(stripe->lock);
     for(;;) {
         if(!port->packets.empty()) {
             auto packet=port->packets.front();port->packets.pop_front();
@@ -813,7 +885,7 @@ extern "C" int32_t win_GetQueuedCompletionStatus(void* handle,uint32_t* bytes,ui
         if(azimuth::runStopping()){lock.unlock();azimuth::leaveIfStopping();lock.lock();}
         if(Clock::now()>=deadline){setLastError(WaitTimeout);return 0;}
         auto step=std::min(deadline,Clock::now()+Slice);
-        Waiting waiting({static_cast<const Object*>(port.get())},false);
+        Waiting waiting({static_cast<const Object*>(port.get())},&stripe,1);
         waiting.waiter.wake.wait_until(lock,step);
     }
 }
@@ -883,7 +955,7 @@ struct PoolObject {
     unsigned running=0;uint32_t threadId=0;uint64_t pendingWork=0;
     void* completion=nullptr;      // UnregisterWaitEx/DeleteTimerQueueTimer event, set when the thread ends
     std::shared_ptr<CompletionPort> port;   // TP_IO: the file's completions
-    unsigned ioRunning=0;          // TP_IO: a packet taken, its callback not yet returned (under waitLock)
+    unsigned ioRunning=0;          // TP_IO: a packet taken, its callback not yet returned (under lockOf(port))
 };
 thread_local PoolObject* activePool=nullptr;
 std::mutex poolLock;
@@ -943,7 +1015,8 @@ void close(void* handle,void* completion,bool wait) {
 void ioLoop(PoolObject& o) {
     static char instance;
     auto port=o.port;
-    std::unique_lock<std::mutex> lock(waitLock);
+    WaitStripe* stripe=&stripeOf(port.get());
+    std::unique_lock<std::mutex> lock(stripe->lock);
     for(;;) {
         if(port->packets.empty()) {
             lock.unlock();
@@ -951,7 +1024,7 @@ void ioLoop(PoolObject& o) {
             azimuth::leaveIfStopping();
             lock.lock();
             if(!port->packets.empty())continue;
-            Waiting waiting({static_cast<const Object*>(port.get())},false);
+            Waiting waiting({static_cast<const Object*>(port.get())},&stripe,1);
             waiting.waiter.wake.wait_until(lock,Clock::now()+Slice);
             continue;
         }
@@ -1177,7 +1250,7 @@ extern "C" void win_WaitForThreadpoolIoCallbacks(void* io,int32_t cancel) {
     if(!o)return;
     for(;;) {
         {
-            std::lock_guard<std::mutex> lock(waitLock);
+            std::lock_guard<std::mutex> lock(lockOf(o->port.get()));
             if(cancel)o->port->packets.clear();
             if(o->port->packets.empty()&&(o->ioRunning==0||activePool==o.get()))return;
         }
@@ -1186,6 +1259,6 @@ extern "C" void win_WaitForThreadpoolIoCallbacks(void* io,int32_t cancel) {
 }
 // The port stays: the file may still be open and bound to it.
 extern "C" void win_CloseThreadpoolIo(void* io) {
-    if(auto o=poolObject(io)){std::lock_guard<std::mutex> lock(waitLock);o->port->packets.clear();}
+    if(auto o=poolObject(io)){std::lock_guard<std::mutex> lock(lockOf(o->port.get()));o->port->packets.clear();}
     close(io,nullptr,false);
 }

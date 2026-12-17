@@ -54,6 +54,47 @@ int main(){
     CHECK(win_SetEvent(second));CHECK(win_WaitForMultipleObjects(2,pair,1,1000)==0);
     CHECK(win_WaitForSingleObject(automatic,0)==258&&win_WaitForSingleObject(second,0)==258);
     CHECK(win_CloseHandle(second));
+    // A sleeping wait for any of several objects (several lock stripes) wakes on each one.
+    void* many[8];for(auto& h:many)h=win_CreateEventW(nullptr,0,0,nullptr);
+    for(unsigned k=0;k<8;++k) {
+        std::thread setter([&]{std::this_thread::sleep_for(std::chrono::milliseconds(5));win_SetEvent(many[k]);});
+        CHECK(win_WaitForMultipleObjects(8,many,0,2000)==k);setter.join();
+    }
+    std::thread both([&]{std::this_thread::sleep_for(std::chrono::milliseconds(5));win_SetEvent(many[1]);std::this_thread::sleep_for(std::chrono::milliseconds(5));win_SetEvent(many[6]);});
+    void* far[]={many[1],many[6]};CHECK(win_WaitForMultipleObjects(2,far,1,2000)==0);both.join();
+    for(auto h:many)CHECK(win_CloseHandle(h));
+    // A contended critical section: every increment counted, no waiter left asleep.
+    {
+        alignas(16) uint8_t section[40];win_InitializeCriticalSection(section);
+        uint64_t total=0;std::vector<std::thread> workers;
+        for(int n=0;n<6;++n) {
+            workers.emplace_back([&,n]{
+                azimuth::ThreadBlock worker(process,nullptr,nullptr,uint32_t(3000+n));(void)worker.enter();
+                for(int i=0;i<20000;++i){win_EnterCriticalSection(section);++total;if(i%64==0)std::this_thread::yield();win_LeaveCriticalSection(section);}
+            });
+        }
+        for(auto& w:workers)w.join();
+        CHECK(total==6*20000);
+    }
+    // WakeConditionVariable wakes one sleeper, WakeAllConditionVariable the rest; a timeout reports 0.
+    {
+        uint64_t srw=0,variable=0;std::atomic<unsigned> woken{0},asleep{0};std::vector<std::thread> sleepers;
+        for(int n=0;n<3;++n) {
+            sleepers.emplace_back([&]{
+                win_AcquireSRWLockExclusive(&srw);++asleep;
+                if(win_SleepConditionVariableSRW(&variable,&srw,5000,0))++woken;
+                win_ReleaseSRWLockExclusive(&srw);
+            });
+        }
+        while(asleep<3)std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        win_AcquireSRWLockExclusive(&srw);win_ReleaseSRWLockExclusive(&srw);   // the last one is asleep
+        win_WakeConditionVariable(&variable);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));CHECK(woken==1);
+        win_WakeAllConditionVariable(&variable);
+        for(auto& t:sleepers)t.join();
+        CHECK(woken==3);
+        win_AcquireSRWLockExclusive(&srw);CHECK(!win_SleepConditionVariableSRW(&variable,&srw,10,0));win_ReleaseSRWLockExclusive(&srw);
+    }
     auto semaphore=win_CreateSemaphoreA(nullptr,0,1000,nullptr);CHECK(semaphore);
     std::atomic<unsigned> ready{0},taken{0};std::vector<std::thread> consumers;
     for(unsigned n=0;n<8;++n)consumers.emplace_back([&]{++ready;for(unsigned i=0;i<125;++i){if(win_WaitForSingleObject(semaphore,2000)!=0){failed=true;return;}++taken;}});
@@ -85,5 +126,5 @@ int main(){
     uint32_t bytes=0;uint64_t key=0;void* overlapped=nullptr;
     CHECK(win_GetQueuedCompletionStatus(port,&bytes,&key,&overlapped,1000));CHECK(bytes==42&&key==123&&overlapped==reinterpret_cast<void*>(456));CHECK(win_CloseHandle(port));
     CHECK(win_CloseHandle(automatic));CHECK(win_CloseHandle(manual));
-    std::puts("OK: events, 2000 handoffs, wait-all, 1000 semaphore permits, recursive mutex, timer, completion port and 200 address races");
+    std::puts("OK: events, 2000 handoffs, wait-all, sleeping wait-any/all across stripes, condition wake-one/all, contended section, 1000 semaphore permits, recursive mutex, timer, completion port and 200 address races");
 }
