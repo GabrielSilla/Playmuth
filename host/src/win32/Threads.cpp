@@ -4,6 +4,7 @@
 // Every wait wakes at least every 100 ms, so that once the run is stopping
 // the waiting engine thread ends instead of waiting forever.
 #include "Win32.h"
+#include "PerThread.h"
 #include <deque>
 #include "../GuestThreads.h"
 #include "../guest_abi.h"
@@ -53,11 +54,22 @@ Clock::time_point deadlineAfter(uint32_t milliseconds) {
 // for the whole process woke every waiting thread, about a hundred, on each of
 // tens of thousands of SetEvent per second). One condition per thread, not per
 // object: on the console each is a kernel object from a small pool.
+// A waker notifies after letting go of the object's lock, when the waiter may
+// already be in another wait, of the other kind: so it notifies both
+// conditions, and reads `several` never (the owner's alone).
 struct Waiter {
     std::condition_variable wake;                       // a wait under one lock
-    std::unique_ptr<std::condition_variable_any> wakeAll;   // a wait under several
+    std::atomic<std::condition_variable_any*> wakeAll{nullptr};   // a wait under several; made once, kept
     std::vector<const Object*> objects;bool several=false;
-    void notify(){if(several)wakeAll->notify_one();else wake.notify_one();}
+    void notify() {
+        wake.notify_one();
+        if(auto all=wakeAll.load(std::memory_order_acquire))all->notify_one();
+    }
+    std::condition_variable_any& severalWake() {
+        auto all=wakeAll.load(std::memory_order_relaxed);
+        if(!all)wakeAll.store(all=new std::condition_variable_any,std::memory_order_release);
+        return *all;
+    }
 };
 struct WaitStripe {std::mutex lock;std::vector<Waiter*> waiters;};
 WaitStripe waitStripes[64];
@@ -76,15 +88,13 @@ struct StripeLocks {
     void lock(){for(size_t n=0;n<count;++n)stripes[n]->lock.lock();}
     void unlock(){for(size_t n=count;n-->0;)stripes[n]->lock.unlock();}
 };
-thread_local Waiter* ownWaiter=nullptr;
 // Registers the calling thread as waiting for these objects until the scope
 // ends, under the locks of their stripes.
 struct Waiting {
     Waiter& waiter;WaitStripe* const* stripes;size_t count;
     Waiting(std::vector<const Object*> objects,WaitStripe* const* in,size_t n)
-        :waiter(ownWaiter?*ownWaiter:*(ownWaiter=new Waiter)),stripes(in),count(n) {
+        :waiter(azimuth::win32::perThread<Waiter>()),stripes(in),count(n) {
         waiter.objects=std::move(objects);waiter.several=count>1;
-        if(waiter.several&&!waiter.wakeAll)waiter.wakeAll=std::make_unique<std::condition_variable_any>();
         for(size_t k=0;k<count;++k)stripes[k]->waiters.push_back(&waiter);
     }
     ~Waiting(){for(size_t k=0;k<count;++k){auto& w=stripes[k]->waiters;w.erase(std::find(w.begin(),w.end(),&waiter));}}
@@ -180,7 +190,7 @@ uint32_t waitFor(const Objects& objects,bool all,uint32_t milliseconds) {
         watched.reserve(objects.size());
         for(auto const& o:objects)watched.push_back(o.get());
         Waiting waiting(std::move(watched),held.stripes,held.count);
-        if(waiting.waiter.several)waiting.waiter.wakeAll->wait_until(lock,wake);
+        if(waiting.waiter.several)waiting.waiter.severalWake().wait_until(lock,wake);
         else {
             std::unique_lock<std::mutex> one(held.stripes[0]->lock,std::adopt_lock);
             waiting.waiter.wake.wait_until(one,wake);
@@ -553,7 +563,6 @@ struct CvSleeper {std::condition_variable wake;const void* variable=nullptr;bool
 struct Condition {std::mutex lock;std::vector<CvSleeper*> sleepers;std::atomic<uint32_t> count{0};};
 Condition conditions[64];
 Condition* condition(const void* variable){return &conditions[(reinterpret_cast<uintptr_t>(variable)>>3)%64];}
-thread_local CvSleeper* ownSleeper=nullptr;
 std::mutex onceLock;std::condition_variable onceChanged;
 // WaitOnAddress sleeps on a condition of its own, listed under one of 64
 // mutexes chosen by the address; WakeByAddressSingle wakes the oldest sleeper
@@ -563,7 +572,6 @@ std::mutex onceLock;std::condition_variable onceChanged;
 struct AddressSleeper {std::condition_variable wake;const void* address=nullptr;bool woken=false;};
 struct AddressBucket {std::mutex lock;std::vector<AddressSleeper*> list;std::atomic<uint32_t> sleepers{0};};
 AddressBucket addressBuckets[64];
-thread_local AddressSleeper* ownAddressSleeper=nullptr;
 AddressBucket& bucketOf(const void* address){return addressBuckets[(reinterpret_cast<uintptr_t>(address)>>3)%64];}
 }
 // The sleeper counted before it reads the word, and a waker changes the word
@@ -578,7 +586,7 @@ struct Sleeping {
 // when woken. Listed before the release: a wake after it always finds us.
 template<class Release>bool sleepOn(void* variable,uint32_t milliseconds,Release release) {
     auto c=condition(variable);auto deadline=deadlineAfter(milliseconds);
-    CvSleeper& me=ownSleeper?*ownSleeper:*(ownSleeper=new CvSleeper);
+    CvSleeper& me=azimuth::win32::perThread<CvSleeper>();
     std::unique_lock<std::mutex> lock(c->lock);
     me.variable=variable;me.woken=false;c->sleepers.push_back(&me);c->count.fetch_add(1,std::memory_order_seq_cst);
     release();
@@ -641,13 +649,20 @@ extern "C" int32_t win_WaitOnAddress(void* address,void* compare,uint64_t size,u
     if(!address||!compare||(size!=1&&size!=2&&size!=4&&size!=8)){setLastError(ErrorInvalidParameter);return 0;}
     auto deadline=deadlineAfter(milliseconds);
     auto& bucket=bucketOf(address);
-    AddressSleeper& me=ownAddressSleeper?*ownAddressSleeper:*(ownAddressSleeper=new AddressSleeper);
+    AddressSleeper& me=azimuth::win32::perThread<AddressSleeper>();
     std::unique_lock<std::mutex> lock(bucket.lock);
     Sleeping sleeping(bucket.sleepers);
     me.address=address;me.woken=false;bucket.list.push_back(&me);
-    struct Unlist{AddressBucket& b;AddressSleeper& s;~Unlist(){b.list.erase(std::find(b.list.begin(),b.list.end(),&s));}} unlist{bucket,me};
+    auto unlist=[&]{bucket.list.erase(std::find(bucket.list.begin(),bucket.list.end(),&me));};
+    struct Unlist{decltype(unlist)& run;~Unlist(){run();}} listed{unlist};
     while(std::memcmp(address,compare,size)==0) {
-        if(azimuth::runStopping()){lock.unlock();azimuth::leaveIfStopping();lock.lock();}
+        // leaveIfStopping leaves by longjmp, past the destructors: unlisted and
+        // uncounted first, or a wake for this address would go to a dead thread.
+        if(azimuth::runStopping()) {
+            unlist();bucket.sleepers.fetch_sub(1,std::memory_order_seq_cst);
+            lock.unlock();azimuth::leaveIfStopping();lock.lock();
+            bucket.sleepers.fetch_add(1,std::memory_order_seq_cst);bucket.list.push_back(&me);
+        }
         if(Clock::now()>=deadline){setLastError(ErrorTimeout);return 0;}
         me.woken=false;
         me.wake.wait_until(lock,std::min(deadline,Clock::now()+Slice));

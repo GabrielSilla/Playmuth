@@ -89,10 +89,21 @@ int main() {
     float fold[16];xaudio_GetOutputMatrix(surround,master,8,2,fold);
     CHECK(fold[0]==1&&fold[1]==0&&near(fold[2],0.7071f)&&fold[3]==0&&near(fold[4],0.7071f)&&fold[5]==0&&near(fold[6],0.7071f));
     CHECK(fold[8]==0&&fold[9]==1&&near(fold[10],0.7071f)&&fold[11]==0&&fold[12]==0&&near(fold[13],0.7071f)&&near(fold[15],0.7071f));
+    // Quad (FL FR BL BR) keeps its rear pair at -3 dB.
+    float quad[8];xaudio_GetOutputMatrix(surround,master,4,2,quad);
+    CHECK(quad[0]==1&&quad[1]==0&&near(quad[2],0.7071f)&&quad[3]==0&&quad[4]==0&&quad[5]==1&&quad[6]==0&&near(quad[7],0.7071f));
     xaudio_DestroyVoice(surround);
+    // A submix sends only to a later stage: not to its own, an earlier one or itself.
+    void* late=nullptr;CHECK(xaudio_CreateSubmixVoice(e,&late,2,48000,0,1,&masterSends,nullptr)==0&&late);
+    SendDescriptor toLate{0,late};Sends lateSends{1,&toLate};
+    void* same=&bogus;CHECK(xaudio_CreateSubmixVoice(e,&same,2,48000,0,1,&lateSends,nullptr)!=0&&!same);
+    void* early=nullptr;CHECK(xaudio_CreateSubmixVoice(e,&early,2,48000,0,0,&lateSends,nullptr)==0&&early);
+    SendDescriptor toEarly{0,early};Sends earlySends{1,&toEarly};
+    CHECK(xaudio_SetOutputVoices(late,&earlySends)!=0&&xaudio_SetOutputVoices(late,&lateSends)!=0);
+    xaudio_DestroyVoice(early);xaudio_DestroyVoice(late);
     // Destroying the submix drops the sends that point at it.
     xaudio_DestroyVoice(submix);
     xaudioRenderForTest(e,out,480);CHECK(near(out[200],0.25f)&&near(out[201],0.25f));
     xaudio_DestroyVoice(src);xaudio_DestroyVoice(direct);
-    std::puts("OK: engine mixes without StartEngine, submix graph, explicit-target matrix, packed buffer and voice state, default 7.1 fold-down, submix teardown");
+    std::puts("OK: engine mixes without StartEngine, submix graph, explicit-target matrix, packed buffer and voice state, default 7.1 and quad fold-down, submix stages, submix teardown");
 }

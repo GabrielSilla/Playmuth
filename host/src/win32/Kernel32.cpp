@@ -2,10 +2,12 @@
 // errors, locks, fiber/thread local storage, the process heap, startup data,
 // code pages and modules.
 #include "Win32.h"
+#include "PerThread.h"
 #include "../guest_abi.h"
 #include "../GuestThreads.h"
 #include "../HostHeap.h"
 #include "../Modules.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -255,7 +257,6 @@ struct SectionSleeper {std::condition_variable wake;const void* section=nullptr;
 struct SectionBucket {std::mutex lock;std::vector<SectionSleeper*> sleepers;};
 SectionBucket sectionBuckets[64];
 SectionBucket& sectionBucketOf(void* section){return sectionBuckets[(reinterpret_cast<uintptr_t>(section)>>4)%64];}
-thread_local SectionSleeper* ownSectionSleeper=nullptr;
 uint64_t* ownerOf(void* section){return reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(section)+CsOwner);}
 uint64_t* waitersOf(void* section){return reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(section)+CsWaiters);}
 int32_t* recursionOf(void* section){return reinterpret_cast<int32_t*>(static_cast<uint8_t*>(section)+CsRecursion);}
@@ -284,18 +285,21 @@ extern "C" void win_EnterCriticalSection(void* section) {
         __builtin_ia32_pause();
     }
     auto& bucket=sectionBucketOf(section);
-    SectionSleeper& sleeper=ownSectionSleeper?*ownSectionSleeper:*(ownSectionSleeper=new SectionSleeper);
+    SectionSleeper& sleeper=azimuth::win32::perThread<SectionSleeper>();
     std::unique_lock<std::mutex> guard(bucket.lock);
     __atomic_fetch_add(waitersOf(section),1,__ATOMIC_SEQ_CST);
-    sleeper.section=section;bucket.sleepers.push_back(&sleeper);
+    auto unlist=[&]{bucket.sleepers.erase(std::find(bucket.sleepers.begin(),bucket.sleepers.end(),&sleeper));};
+    sleeper.section=section;sleeper.woken=false;bucket.sleepers.push_back(&sleeper);
     auto reportAt=std::chrono::steady_clock::now()+std::chrono::seconds(10);bool reported=false;
     while(!claim(section,me)) {
         sleeper.woken=false;   // a wake that lost the section to another thread: wait for the next
         sleeper.wake.wait_for(guard,std::chrono::milliseconds(100));
         if(azimuth::runStopping()) {
-            __atomic_fetch_sub(waitersOf(section),1,__ATOMIC_SEQ_CST);
+            // leaveIfStopping leaves by longjmp: unlisted first, or the next
+            // LeaveCriticalSection would wake this dead thread and no other.
+            unlist();__atomic_fetch_sub(waitersOf(section),1,__ATOMIC_SEQ_CST);
             guard.unlock();azimuth::leaveIfStopping();guard.lock();
-            __atomic_fetch_add(waitersOf(section),1,__ATOMIC_SEQ_CST);
+            __atomic_fetch_add(waitersOf(section),1,__ATOMIC_SEQ_CST);bucket.sleepers.push_back(&sleeper);
         }
         if(!reported&&std::chrono::steady_clock::now()>=reportAt) {
             reported=true;
@@ -307,7 +311,7 @@ extern "C" void win_EnterCriticalSection(void* section) {
             }
         }
     }
-    bucket.sleepers.erase(std::find(bucket.sleepers.begin(),bucket.sleepers.end(),&sleeper));
+    unlist();
     __atomic_fetch_sub(waitersOf(section),1,__ATOMIC_SEQ_CST);
     guard.unlock();
     entered(section);

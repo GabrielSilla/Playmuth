@@ -49,6 +49,7 @@ void callback(void* object,unsigned slot,uint64_t a=0,uint64_t b=0) {
     guestCall8(vtable[slot],reinterpret_cast<uint64_t>(object),a,b,0,0,0,0,0);
 }
 constexpr auto IdleAfter=std::chrono::seconds(2);
+constexpr auto IdlePass=std::chrono::milliseconds(100);
 enum VoiceCallback {PassStart=0,PassEnd=1,StreamEnd=2,BufferStart=3,BufferEnd=4,LoopEnd=5};
 enum EngineCallback {ProcessingStart=0,ProcessingEnd=1};
 
@@ -86,11 +87,14 @@ struct Engine {
     std::vector<void*> callbacks;Master* master=nullptr;std::vector<Source*> sources;std::vector<Submix*> submixes;
     // XAudio2Create's engine runs at once; StartEngine only follows a StopEngine.
     bool started=true;
-    // With no voice playing for IdleAfter, the engine stops its passes and
-    // callbacks until one plays again (title 1.63: Azimuth's console-audio
+    // With no voice playing for IdleAfter, the engine slows to one pass per
+    // IdlePass until one plays again (title 1.63: Azimuth's console-audio
     // emulation, which the submix voice turns on, kept the game's audio threads
     // busy all through gameplay with nothing to play: 59 fps became 26-45).
-    std::chrono::steady_clock::time_point lastPlayed=std::chrono::steady_clock::now();bool idle=false;
+    // Slowed, not stopped: a title that submits its buffers from the pass
+    // callbacks (OnVoiceProcessingPassStart's bytes required) only plays again
+    // after a pass, and with none would stay silent for good.
+    std::chrono::steady_clock::time_point lastPlayed=std::chrono::steady_clock::now(),idlePassAt{};bool idle=false;
 };
 // Every engine and voice belongs to `lock`, held by the mixer while it calls back
 // (recursive: callbacks submit buffers).
@@ -120,16 +124,18 @@ float sample(const Source& s,const uint8_t* p) {
     }
 }
 // The default matrix from `from` to `to` channels, as XAudio2 sets it up: mono
-// to the front pair, anything to mono averaged, 5.1/7.1 (FL FR FC LFE BL BR SL SR)
-// folded to stereo at -3 dB without the LFE, otherwise channel to channel.
+// to the front pair, anything to mono averaged, quad (FL FR BL BR) and 5.1/7.1
+// (FL FR FC LFE BL BR SL SR) folded to stereo at -3 dB without the LFE,
+// otherwise channel to channel.
 void defaultMatrix(std::vector<float>& matrix,uint32_t from,uint32_t to) {
     matrix.assign(size_t(to)*from,0.0f);
     auto at=[&](uint32_t d,uint32_t c)->float&{return matrix[size_t(d)*from+c];};
     if(from==1){for(uint32_t d=0;d<std::min(to,2u);++d)at(d,0)=1.0f;return;}
     if(to==1){for(uint32_t c=0;c<from;++c)at(0,c)=1.0f/float(from);return;}
     for(uint32_t c=0;c<std::min(from,to);++c)at(c,c)=1.0f;
+    constexpr float Half=0.70710678f;
+    if(to==2&&from==4){at(0,2)=at(1,3)=Half;return;}
     if(to==2&&from>=6) {
-        constexpr float Half=0.70710678f;
         at(0,2)=at(1,2)=Half;
         for(uint32_t c=4;c<from;++c)at(c%2,c)=Half;
     }
@@ -141,8 +147,11 @@ Voice* destination(Engine& e,void* named) {
 }
 uint32_t channelsOf(Engine& e,const Send& s){return s.to?s.to->channels:e.master?e.master->channels:DefaultChannels;}
 // XAUDIO2_VOICE_SENDS (packed): SendCount, then pSends of XAUDIO2_SEND_DESCRIPTOR
-// {Flags, pOutputVoice} (12 bytes each). No sends: the mastering voice.
-bool readSends(Engine& e,const void* p,std::vector<Send>& out) {
+// {Flags, pOutputVoice} (12 bytes each). No sends: the mastering voice. A
+// submix of stage `after` sends only to later stages (the mix runs by stage, so
+// an earlier or equal one, itself included, would be mixed already); a source
+// voice passes -1.
+bool readSends(Engine& e,const void* p,std::vector<Send>& out,int64_t after=-1) {
     out.clear();
     if(!p){out.emplace_back();return true;}
     auto b=static_cast<const uint8_t*>(p);
@@ -153,6 +162,7 @@ bool readSends(Engine& e,const void* p,std::vector<Send>& out) {
         if(!named)return false;
         Send s;s.to=destination(e,named);
         if(s.to&&std::find(e.submixes.begin(),e.submixes.end(),s.to)==e.submixes.end())return false;
+        if(s.to&&int64_t(static_cast<Submix*>(s.to)->stage)<=after)return false;
         out.push_back(std::move(s));
     }
     return true;
@@ -281,11 +291,12 @@ uint32_t xaudio_ThreadMain(void*) {
                 if(idle!=e->idle) {
                     e->idle=idle;
                     static std::atomic<unsigned> said{0};
-                    if(said++<32)log(idle?"XAudio2: nenhuma voz tocando, motor em pausa":"XAudio2: voz tocando, motor retomado");
+                    if(said++<32)log(idle?"XAudio2: nenhuma voz tocando, motor em ritmo lento (um passo a cada 100 ms)":"XAudio2: voz tocando, motor retomado");
                 }
-                if(idle)continue;
+                if(idle&&now<e->idlePassAt)continue;
                 uint32_t frames=e->master->rate*QuantumMs/1000;
                 if(hostAudioStreamSpace(e->master->stream)<frames)continue;
+                if(idle)e->idlePassAt=now+IdlePass;
                 auto start=std::chrono::steady_clock::now();
                 render(*e,mix,frames);
                 uint64_t took=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count());
@@ -363,7 +374,7 @@ int32_t xaudio_CreateSubmixVoice(void* self,void** out,uint32_t channels,uint32_
     auto x=new Submix;x->vtable=guestXAudio2SubmixVtable;x->engine=e;
     x->channels=channels;x->rate=rate;x->flags=flags;x->stage=stage;x->channelVolumes.assign(channels,1.0f);
     std::lock_guard<std::recursive_mutex> guard(lock);
-    if(!readSends(*e,sends,x->sends)){delete x;reportOnce("XAudio2: envios de submix invalidos");return InvalidArgument;}
+    if(!readSends(*e,sends,x->sends,stage)){delete x;reportOnce("XAudio2: envios de submix invalidos");return InvalidArgument;}
     if(effects)reportOnce("XAudio2: cadeia de efeitos ignorada");
     if(e->master&&rate!=e->master->rate)reportOnce("XAudio2: submix com taxa diferente da voz principal, sem conversao");
     auto at=std::upper_bound(e->submixes.begin(),e->submixes.end(),stage,[](uint32_t v,const Submix* y){return v<y->stage;});
@@ -415,8 +426,7 @@ int32_t xaudio_SetOutputVoices(void* self,const void* sends) {
     if(v->vtable==guestXAudio2MasterVtable)return InvalidCall;
     std::lock_guard<std::recursive_mutex> guard(lock);
     std::vector<Send> list;
-    if(!readSends(*v->engine,sends,list))return InvalidArgument;
-    for(auto& s:list)if(s.to==v)return InvalidArgument;
+    if(!readSends(*v->engine,sends,list,isSubmix(v)?int64_t(static_cast<Submix*>(v)->stage):-1))return InvalidArgument;
     v->sends.swap(list);return Ok;
 }
 int32_t xaudio_SetEffectChain(void*,const void* effects){if(effects)reportOnce("XAudio2: SetEffectChain ignorado");return Ok;}
