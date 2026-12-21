@@ -135,6 +135,7 @@ constexpr uint32_t InvalidAttributes=0xffffffff,AttributeReadOnly=0x1,AttributeD
 constexpr uint32_t GenericRead=0x80000000,GenericWrite=0x40000000,GenericAll=0x10000000,FileReadData=0x1,FileWriteData=0x2,FileAppendData=0x4;
 constexpr uint32_t CreateNew=1,CreateAlways=2,OpenExisting=3,OpenAlways=4,TruncateExisting=5;
 constexpr uint32_t FlagBackupSemantics=0x02000000,FlagDeleteOnClose=0x04000000;
+constexpr uint32_t FlagOverlapped=0x40000000;
 constexpr int64_t UnixToFileTime=116444736000000000LL;
 void* invalid(){return reinterpret_cast<void*>(InvalidHandle);}
 std::string utf8Of(const std::u16string& text){return utf8(reinterpret_cast<const uint16_t*>(text.data()),text.size());}
@@ -161,6 +162,7 @@ struct File:Object {
     std::atomic<void*> port{nullptr};uint64_t portKey=0;uint8_t notifyModes=0;
     uint32_t cacheId=0;   // a game file (Mount): its reads go through the block cache
     uint32_t access=0;    // CreateFileW's desired access, for the read log
+    bool asynchronous=false;
     ~File() override {
         {
             std::lock_guard<std::mutex> guard(descriptorsLock);
@@ -587,6 +589,7 @@ extern "C" void* win_CreateFileW(const uint16_t* name,uint32_t access,uint32_t,v
     // Any game file, whatever access it was opened with (title 1.22: the
     // reads that mattered missed the cache when only read-only opens used it).
     file->access=access;
+    file->asynchronous=(flags&FlagOverlapped)!=0;
     if(readOnlyContent(file->host))file->cacheId=cacheIdOf(file->host);
     file->deleteOnClose=flags&FlagDeleteOnClose;
     setLastError(exists&&(disposition==CreateAlways||disposition==OpenAlways)?ErrorAlreadyExists:ErrorSuccess);
@@ -615,15 +618,20 @@ namespace {
 constexpr uint32_t ErrorIoPending=997;
 constexpr uint8_t SkipPortOnSuccess=0x1,SkipSetEvent=0x2;
 uint64_t overlappedOffset(const void* overlapped){uint32_t low,high;std::memcpy(&low,static_cast<const uint8_t*>(overlapped)+16,4);std::memcpy(&high,static_cast<const uint8_t*>(overlapped)+20,4);return uint64_t(high)<<32|low;}
-// Fills the OVERLAPPED, signals its event, queues the packet; true when a packet went to a port.
-bool completeOverlapped(File& file,void* overlapped,uint64_t status,uint64_t count,bool success) {
+// Return true when the caller should report ERROR_IO_PENDING.
+enum class Transfer {Read,Write};
+bool completeOverlapped(File& file,void* overlapped,uint64_t status,uint64_t count,Transfer transfer) {
+    bool success=status==0;
     auto p=static_cast<uint8_t*>(overlapped);std::memcpy(p,&status,8);std::memcpy(p+8,&count,8);
     void* stored;std::memcpy(&stored,p+24,8);
     bool noPacket=reinterpret_cast<uintptr_t>(stored)&1;
     void* event=reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(stored)&~uintptr_t(1));
-    if(event&&!(file.notifyModes&SkipSetEvent&&success))win_SetEvent(event);
+    bool signaled=event&&!(file.notifyModes&SkipSetEvent&&success)&&win_SetEvent(event);
     void* port=file.port.load();
-    if(!success||!port||noPacket||(file.notifyModes&SkipPortOnSuccess))return false;
+    // FM5 and FM6 rely on the pending path for event-only archive reads,
+    // even when the event has already been signaled before ReadFile returns.
+    if(!port)return transfer==Transfer::Read&&success&&file.asynchronous&&signaled&&!file.notifyModes;
+    if(!success||noPacket||(file.notifyModes&SkipPortOnSuccess))return false;
     static std::atomic<unsigned> posted{0};
     if(posted++==0)log("E/S assincrona: primeira conclusao entregue a uma porta de conclusao ("+utf8Of(file.guest)+")");
     return win_PostQueuedCompletionStatus(port,uint32_t(count),file.portKey,overlapped)!=0;
@@ -681,8 +689,8 @@ extern "C" int32_t win_ReadFile(void* handle,void* buffer,uint32_t count,uint32_
     if(!overlapped)file->position=start+total;
     if(done)*done=uint32_t(total);
     if(overlapped) {
-        if(!total&&count){completeOverlapped(*file,overlapped,0xc0000011,0,false);setLastError(ErrorHandleEof);return 0;}   // STATUS_END_OF_FILE
-        if(completeOverlapped(*file,overlapped,0,total,true)){setLastError(ErrorIoPending);return 0;}
+        if(!total&&count){completeOverlapped(*file,overlapped,0xc0000011,0,Transfer::Read);setLastError(ErrorHandleEof);return 0;}   // STATUS_END_OF_FILE
+        if(completeOverlapped(*file,overlapped,0,total,Transfer::Read)){setLastError(ErrorIoPending);return 0;}
     }
     return 1;
 }
@@ -704,7 +712,7 @@ extern "C" int32_t win_WriteFile(void* handle,const void* buffer,uint32_t count,
     }
     if(!overlapped)file->position=start+total;
     if(done)*done=uint32_t(total);
-    if(overlapped&&completeOverlapped(*file,overlapped,0,total,true)){setLastError(ErrorIoPending);return 0;}
+    if(overlapped&&completeOverlapped(*file,overlapped,0,total,Transfer::Write)){setLastError(ErrorIoPending);return 0;}
     return 1;
 }
 extern "C" int32_t win_GetFileSizeEx(void* handle,int64_t* size) {

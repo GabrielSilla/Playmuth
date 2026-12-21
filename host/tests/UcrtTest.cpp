@@ -156,6 +156,14 @@ int main() {
     // Libraries the game loads by name and Winsock by ordinal.
     auto ucrt=win_LoadLibraryExW(w(u"ucrtbase.dll"),nullptr,0);
     check(ucrt&&win_GetProcAddress(ucrt,"_initterm_e"),"ucrtbase.dll servido pelo msvcrt do host");
+    auto crt=win_LoadLibraryA("msvcrt.dll");
+    using Delete=void (__attribute__((ms_abi)) *)(void*);
+    auto scalarDelete=reinterpret_cast<Delete>(win_GetProcAddress(crt,"??3@YAXPEAX@Z"));
+    check(crt&&scalarDelete,"msvcrt.dll exporta operator delete para XG");
+    if(scalarDelete) {
+        scalarDelete(win_malloc(128));
+        scalarDelete(nullptr);
+    }
     auto winsock=win_LoadLibraryExW(w(u"WS2_32.dll"),nullptr,0);
     check(winsock&&win_GetProcAddress(winsock,reinterpret_cast<const char*>(uintptr_t(23)))==win_GetProcAddress(winsock,"socket"),"ws2_32 #23 e socket");
     auto combase=win_LoadLibraryExW(w(u"combase.dll"),nullptr,0);
