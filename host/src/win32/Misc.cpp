@@ -20,7 +20,7 @@ using namespace azimuth::win32;
 
 namespace {
 constexpr uint32_t ErrorEnvvarNotFound=203;
-constexpr int32_t ENotImplemented=int32_t(0x80004001),ClassNotRegistered=int32_t(0x80040154);
+constexpr int32_t ClassNotRegistered=int32_t(0x80040154);
 void once(const char* what) {
     static std::mutex lock;static std::vector<std::string> told;
     std::lock_guard<std::mutex> guard(lock);
@@ -108,10 +108,11 @@ extern "C" uint32_t win_ResetWriteWatch(void* base,uint64_t size){
     watchResets.fetch_add(1,std::memory_order_relaxed);return resetWriteWatch(base,size);
 }
 
-// COM with two classes, MMDeviceEnumerator (Audio.cpp) and the WIC factory
-// (Wic.cpp); every other class is "not registered", named in the log.
+// COM with MMDeviceEnumerator (Audio.cpp), the WIC factory (Wic.cpp) and the
+// common file dialogs (FileDialog.cpp); every other class is "not registered", named in the log.
 int32_t createAudioEnumerator(const void* id,const void* want,void** out,bool& known);
 extern "C" int32_t createWicFactory(const void* id,const void* want,void** out,bool& known);   // Wic.cpp, title 1.42
+extern "C" int32_t createFileDialog(const void* id,const void* want,void** out,bool& known);   // FileDialog.cpp
 extern "C" void* win_CoTaskMemAlloc(uint64_t size){return azimuth::heapAlloc(size,16,false);}
 extern "C" void win_CoTaskMemFree(void* block){azimuth::heapFree(block);}
 extern "C" int32_t win_CoInitializeEx(void*,uint32_t){return 0;}
@@ -124,6 +125,8 @@ extern "C" int32_t win_CoCreateInstance(const void* id,void*,uint32_t,const void
     int32_t result=createAudioEnumerator(id,want,out,known);
     if(known)return result;
     result=createWicFactory(id,want,out,known);
+    if(known)return result;
+    result=createFileDialog(id,want,out,known);
     if(known)return result;
     if(out)*out=nullptr;
     static std::atomic<unsigned> reports{0};
@@ -145,11 +148,7 @@ extern "C" int32_t win_CoCreateGuid(uint8_t* guid) {
     guid[7]=uint8_t((guid[7]&0x0f)|0x40);guid[8]=uint8_t((guid[8]&0x3f)|0x80);
     return 0;
 }
-extern "C" int32_t win_SHCreateItemFromParsingName(const uint16_t* path,void*,const void*,void** out) {
-    if(out)*out=nullptr;
-    log("SHCreateItemFromParsingName: "+(path?utf8(path,length(path)):std::string("(nulo)"))+" ainda sem implementacao (E_NOTIMPL)");
-    return ENotImplemented;
-}
+// SHCreateItemFromParsingName: FileDialog.cpp.
 
 // RTL_OSVERSIONINFOW / EXW: the same Windows 10 GetVersionExW reports; NTSTATUS.
 extern "C" int32_t win_RtlGetVersion(void* info) {
@@ -211,8 +210,12 @@ extern "C" uint32_t win_K32GetMappedFileNameW(void* process,void* address,uint16
 // name, the list of them. The answer is a list ending in two nulls.
 extern "C" uint32_t win_QueryDosDeviceW(const uint16_t* name,uint16_t* buffer,uint32_t size) {
     std::u16string drives=u"C";
-    for(auto const& m:azimuth::win32::process().mounts)
-        if(m.guest.size()>=2&&m.guest[1]==u':'&&drives.find(m.guest[0])==std::u16string::npos)drives+=m.guest[0];
+    for(auto const& m:azimuth::win32::process().mounts) {
+        if(m.guest.size()<2||m.guest[1]!=u':'||drives.find(m.guest[0])!=std::u16string::npos)continue;
+        auto drive=azimuth::win32::driveOf(m.guest[0]);
+        if(drive&&m.guest.size()==2&&!azimuth::win32::driveReady(*drive))continue;
+        drives+=m.guest[0];
+    }
     std::u16string out;
     if(!name){for(auto d:drives){out+=d;out+=u':';out+=u'\0';}}
     else {

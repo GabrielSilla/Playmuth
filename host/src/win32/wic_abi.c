@@ -70,13 +70,13 @@ MISSING(Stream,11)    // UnlockRegion
 METHOD(StreamStat,int32_t,(void* self,void* stat,uint32_t flags),(self,stat,flags))
 METHOD(StreamClone,int32_t,(void* self,void** clone),(self,clone))
 MISSING(Stream,14)    // InitializeFromIStream
-MISSING(Stream,15)    // InitializeFromFilename
+METHOD(InitializeFromFilename,int32_t,(void* self,const uint16_t* name,uint32_t access),(self,name,access))
 METHOD(InitializeFromMemory,int32_t,(void* self,uint8_t* data,uint32_t size),(self,data,size))
 MISSING(Stream,17)    // InitializeFromIStreamRegion
 const void* const guestWicStreamVtable[WicStreamSlots]={
     UNKNOWN,(const void*)&ms_StreamRead,(const void*)&ms_StreamWrite,(const void*)&ms_StreamSeek,(const void*)&ms_StreamSetSize,
     (const void*)&ms_StreamCopyTo,(const void*)&ms_StreamCommit,(const void*)&ms_StreamRevert,(const void*)&ms_Stream_10,(const void*)&ms_Stream_11,
-    (const void*)&ms_StreamStat,(const void*)&ms_StreamClone,(const void*)&ms_Stream_14,(const void*)&ms_Stream_15,
+    (const void*)&ms_StreamStat,(const void*)&ms_StreamClone,(const void*)&ms_Stream_14,(const void*)&ms_InitializeFromFilename,
     (const void*)&ms_InitializeFromMemory,(const void*)&ms_Stream_17,
 };
 
