@@ -365,7 +365,7 @@ int main(int argc,char** argv) {
         // thread loads vkd3d-proton's d3d12.dll as the engine would.
         run.process=std::make_unique<ProcessBlock>(0);
         // C:\azimuth is the report folder: vkd3d-proton keeps its pipeline cache there.
-        win32::configure({0,0,u"C:\\azimuth\\d3d12-check.exe","d3d12-check.exe",{{u"C:\\azimuth",platform::reportDir()}},u"C:\\azimuth"});
+        win32::configure({0,0,u"C:\\azimuth\\d3d12-check.exe","d3d12-check.exe",{{u"C:\\azimuth",platform::reportDir()}},u"C:\\azimuth",{}});
         setupGuest({nullptr,run.process.get(),{}});
       }else {
         auto path=findEngine(argc,argv);
@@ -398,7 +398,12 @@ int main(int argc,char** argv) {
         if(engineDir.size()>7&&engineDir.compare(engineDir.size()-7,7,"/PC/FH2")==0)
             mounts.push_back({u"E:",engineDir.substr(0,engineDir.size()-7)});
         for(auto const& mount:mounts)note("Unidade: "+win32::utf8(reinterpret_cast<const uint16_t*>(mount.guest.data()),mount.guest.size())+" -> "+mount.host);
-        win32::configure({run.image->base(),run.image->size(),u"E:\\PC\\FH2\\azimuth.exe","azimuth.exe",mounts,u"E:\\PC\\FH2"});
+        auto drives=win32::storageDrives("");
+        for(auto const& d:drives)mounts.push_back({std::u16string(1,d.letter)+u":",d.host});
+        note("Armazenamento:"+win32::storageReport(drives,"/mnt"));
+        win32::Process configured{run.image->base(),run.image->size(),u"E:\\PC\\FH2\\azimuth.exe","azimuth.exe",mounts,u"E:\\PC\\FH2",{}};
+        configured.drives=drives;
+        win32::configure(configured);
         setupGuest({run.image.get(),run.process.get(),run.image->tlsCallbacks()});
       }
         if(!run.d3d12&&mapOnly()) {

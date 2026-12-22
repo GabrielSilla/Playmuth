@@ -6,6 +6,8 @@
 #include "../src/win32/Win32.h"
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -171,6 +173,35 @@ int main() {
         }
         bytes.clear();
         check(encode(Bmp,false,bytes)&&difference(bytes,mean)&&mean==0,"BMP codificado e decodificado sem perda");
+        // The launcher's copy of a game's picture (data\titles\<title>\art\splash.jpg):
+        // a JPEG encoded into IWICStream::InitializeFromFilename's file, read back by name.
+        {
+            char temp[]="/tmp/azimuth-wic-files-XXXXXX";
+            if(!mkdtemp(temp))return 1;
+            const std::string dir=temp;
+            std::filesystem::create_directories(dir+"/art");
+            azimuth::win32::configure({0,0,u"E:\\azimuth.exe","azimuth.exe",{{u"E:",dir}},u"E:\\",{}});
+            const char16_t file[]=u"E:\\art\\splash.jpg";
+            void* out=nullptr;void* encoder=nullptr;void* frame=nullptr;
+            uint8_t format[16];std::memcpy(format,Bgra,16);
+            bool good=ok(call(factory,14,u(&out)))&&out&&ok(call(out,15,u(file),0x40000000))&&
+                      ok(call(factory,8,u(Jpeg),0,u(&encoder)))&&ok(call(encoder,3,u(out),2))&&ok(call(encoder,10,u(&frame),0))&&
+                      ok(call(frame,4,W,H))&&ok(call(frame,6,u(format)))&&ok(call(frame,10,H,W*4,source.size(),u(source.data())))&&
+                      ok(call(frame,12))&&ok(call(encoder,11));
+            for(void* o:{frame,encoder,out})if(o)call(o,2);
+            std::ifstream written(dir+"/art/splash.jpg",std::ios::binary);
+            std::vector<uint8_t> jpeg((std::istreambuf_iterator<char>(written)),std::istreambuf_iterator<char>());
+            check(good&&jpeg.size()>200&&jpeg[0]==0xff&&jpeg[1]==0xd8,"InitializeFromFilename: JPEG gravado em E:\\art\\splash.jpg ("+std::to_string(jpeg.size())+" bytes)");
+            check(difference(jpeg,mean)&&mean<4,"InitializeFromFilename: o arquivo decodifica de volta (diferenca "+std::to_string(mean)+")");
+            void* in=nullptr;std::vector<uint8_t> first(4);uint32_t read=0;
+            check(ok(call(factory,14,u(&in)))&&ok(call(in,15,u(file),0x80000000))&&ok(call(in,3,u(first.data()),4,u(&read)))&&read==4&&first[0]==0xff&&first[1]==0xd8,
+                  "InitializeFromFilename para leitura");
+            if(in)call(in,2);
+            void* missing=nullptr;const char16_t none[]=u"E:\\none\\tile.png";
+            check(ok(call(factory,14,u(&missing)))&&uint32_t(call(missing,15,u(none),0x40000000))==0x80070003,"InitializeFromFilename numa pasta que nao existe: ERROR_PATH_NOT_FOUND");
+            if(missing)call(missing,2);
+            std::filesystem::remove_all(dir);
+        }
     }
     for(void* o:{converter,frame,decoder,stream,factory})call(o,2);
     std::printf(failures?"FALHOU: %d verificacoes de WIC\n":"OK: WIC (fabrica, stream, decodificador, quadro e conversor)\n",failures);
