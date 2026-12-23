@@ -83,7 +83,8 @@ std::string baseName(std::string name) {
 // The host library name an import refers to, as listed in exports.inc.
 std::string hostLibrary(std::string name) {
     name=baseName(name);
-    if(name.rfind("api-ms-win-core-",0)==0)name="kernel32";
+    if(name.rfind("api-ms-win-core-winrt-",0)==0)name="combase";
+    else if(name.rfind("api-ms-win-core-",0)==0)name="kernel32";
     if(name.rfind("api-ms-win-crt-",0)==0)name="msvcrt";   // the Universal CRT (FFmpeg's DLLs)
     if(name=="ucrtbase")name="msvcrt";   // and its own DLL (Forza Horizon 3)
     for(auto& c:name)if(c=='-')c='_';
@@ -270,6 +271,16 @@ static uint64_t mapModule(const std::string& name,const std::string& adapterPath
             if(!adapterPath.empty()&&(!expectedHash||digest!=expectedHash))
                 throw std::runtime_error("Extra Options: versao de DLL desconhecida");
             m.parsed=std::make_unique<PeImage>(std::move(bytes));
+            // Optional plugins use host APIs only. Reject incomplete bindings
+            // before allocating permanent import stubs or consuming TLS slots.
+            if(expectedHash&&name!="winmm") {
+                std::string missing;
+                for(const auto& item:m.parsed->imports) {
+                    if(!item.byOrdinal&&hostExport(hostLibrary(item.library),item.symbol.c_str()))continue;
+                    missing+=" "+item.library+"!"+(item.byOrdinal?"#"+std::to_string(item.ordinal):item.symbol);
+                }
+                if(!missing.empty())throw std::runtime_error("imports indisponiveis:"+missing);
+            }
             m.firstSlot=nextSlot;nextSlot+=uint32_t(m.parsed->imports.size());
             auto stubs=static_cast<uint8_t*>(buildImportStubs(m.firstSlot,m.parsed->imports.size()));
             if(m.parsed->directories[9].size)m.tlsIndex=nextTlsIndex++;
@@ -368,17 +379,33 @@ uint64_t loadModule(const std::string& wanted) {
     if(name=="winmm"&&wanted.find_first_of("\\/")!=std::string::npos)return 0;
     // Extra Options 0.6.1 requests its plugins by absolute guest path.
     // Restrict loading to the bundled binaries in the runtime's mods folder.
-    if(name=="eo_garageenginerev"||name=="eo_weathercontrol") {
+    struct Plugin {const char* name;const char16_t* root;size_t size;const char* digest;};
+    static constexpr Plugin plugins[]={
+        {"eo_garageenginerev",u"E:\\PC\\FH2\\mods\\Forza Horizon 2\\",13824,
+         "ba6b6df6446c1c0d9f6045759b57e215ba00fe26b9d40e075907dffd56e98031"},
+        {"eo_weathercontrol",u"E:\\PC\\FH2\\mods\\Forza Horizon 2\\",40448,
+         "5399ac6225c5a038af6bef96fa9f3224505c68f6acf91fbef4edba19d349b4c9"},
+        {"nopause",u"E:\\PC\\FH2\\mods\\Forza Horizon 3\\",54784,
+         "61cbbc4189c106cee9228c4fe226c26b1de1866afd0a9d7dc82f4ccd20878325"},
+        {"groovemusicradio",u"E:\\PC\\FH2\\mods\\Forza Horizon 3\\",1668096,
+         "0fccd8afe3367ad31cf0f934320beca635ea48c402179d1942816f6f98e9df7a"}
+    };
+    for(const auto& plugin:plugins) {
+        if(name!=plugin.name)continue;
         if(!findModule("winmm"))return 0;
         auto full=win32::utf16(wanted);
-        if(full.find(u"E:\\PC\\FH2\\mods\\")!=0||full.find(u"..")!=full.npos||full.find(u'/')!=full.npos)return 0;
+        if(full.find(plugin.root)!=0||full.find(u"..")!=full.npos||full.find(u'/')!=full.npos)return 0;
         auto path=win32::hostPath(full);
         struct stat info;
-        if(path.empty()||stat(path.c_str(),&info)||!S_ISREG(info.st_mode)||info.st_size>65536)return 0;
-        const char* digest=name=="eo_garageenginerev"?
-            "ba6b6df6446c1c0d9f6045759b57e215ba00fe26b9d40e075907dffd56e98031":
-            "5399ac6225c5a038af6bef96fa9f3224505c68f6acf91fbef4edba19d349b4c9";
-        return mapModule(name,path,digest);
+        if(path.empty()||stat(path.c_str(),&info)||!S_ISREG(info.st_mode)) {
+            log("Extra Options: plugin nao encontrado: "+wanted);
+            return 0;
+        }
+        if(uint64_t(info.st_size)!=plugin.size) {
+            log("Extra Options: tamanho inesperado de "+wanted+": "+std::to_string(info.st_size));
+            return 0;
+        }
+        return mapModule(name,path,plugin.digest);
     }
     return mapModule(name,{});
 }

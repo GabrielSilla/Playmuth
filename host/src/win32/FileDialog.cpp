@@ -53,6 +53,17 @@ std::u16string itemPath(void* item){return item&&com(item)->vtable==guestShellIt
 }
 
 extern "C" {
+int32_t win_SHGetKnownFolderPath(const void* id,uint32_t flags,void* token,uint16_t** out) {
+    constexpr Guid Music{0x4bd8d571,0x6d19,0x48d3,{0xbe,0x97,0x42,0x22,0x20,0x08,0x0e,0x43}};
+    if(!out)return Pointer;
+    *out=nullptr;
+    if(token||!same(id,Music)||flags)return NotImplemented;
+    // Expose the music folder beside the engine through its existing mount.
+    const auto& engine=process().modulePath;
+    auto slash=engine.find_last_of(u"\\/");
+    if(slash==engine.npos)return FileNotFound;
+    return copyText(engine.substr(0,slash+1)+u"music",out);
+}
 int32_t fileDialogMissing(const char* object,uint32_t slot) {
     log(std::string("Dialogo de arquivos: ")+object+" slot "+std::to_string(slot)+" ainda sem implementacao (E_NOTIMPL)");
     return NotImplemented;

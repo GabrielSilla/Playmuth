@@ -194,6 +194,37 @@ void rawReport(const char* text,int length) {
     if(faultReport<0||length<=0)return;
     (void)!write(faultReport,text,size_t(length));fsync(faultReport);
 }
+// The hash-verified 0.6.1 adapter uses __try around memory_copy in
+// memory_read and memory_read_pointer. Resume at their own __except
+// landing pads only for these two calls. The leaf copy routine never
+// changes RSP, so the call's return slot is still at the top of the stack.
+bool recoverExtraOptionsRead(uint64_t rip,uint64_t rsp,void* context) {
+    auto base=setup.extraOptions;
+    if(!base||rip<base+0x1e00||rip>=base+0x1ebf)return false;
+#if defined(__linux__)
+    auto& registers=static_cast<ucontext_t*>(context)->uc_mcontext;
+    auto& pc=registers.gregs[REG_RIP];
+    auto& sp=registers.gregs[REG_RSP];
+    auto frame=uint64_t(registers.gregs[REG_RBP]);
+#else
+    auto registers=reinterpret_cast<mcontext_t*>(static_cast<char*>(context)+0x40);
+    auto& pc=registers->mc_rip;
+    auto& sp=registers->mc_rsp;
+    auto frame=uint64_t(registers->mc_rbp);
+#endif
+    if(frame!=rsp+0x28||(rsp&15)!=8)return false;
+    auto caller=*reinterpret_cast<const uint64_t*>(rsp);
+    if(caller==base+0x23be)pc=base+0x23c7;
+    else if(caller==base+0x2487)pc=base+0x249b;
+    else return false;
+    sp+=8;
+    static std::atomic_flag reported=ATOMIC_FLAG_INIT;
+    if(!reported.test_and_set()) {
+        static const char text[]="Extra Options: guarded memory read failed; resumed exception handler\n";
+        rawReport(text,int(sizeof text-1));
+    }
+    return true;
+}
 void onFault(int number,siginfo_t* info,void* context) {
     uint64_t rip=0,rsp=0,err=0,trap=0;
     auto uc=static_cast<ucontext_t*>(context);
@@ -215,6 +246,9 @@ void onFault(int number,siginfo_t* info,void* context) {
     }
     inFault=true;
     if(number==SIGSEGV&&current&&win32::dispatchAccessViolation(reinterpret_cast<uint64_t>(info->si_addr),(err&16)?8:(err&2)?1:0,context)){
+        inFault=false;return;
+    }
+    if(number==SIGSEGV&&current&&!(err&18)&&recoverExtraOptionsRead(rip,rsp,context)){
         inFault=false;return;
     }
     // Forza Horizon 2's States::StopTimeOfDay (title 1.23): it marks the time

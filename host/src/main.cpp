@@ -414,7 +414,7 @@ int main(int argc,char** argv) {
         win32::Process configured{run.image->base(),run.image->size(),u"E:\\PC\\FH2\\azimuth.exe","azimuth.exe",mounts,u"E:\\PC\\FH2",{}};
         configured.drives=drives;
         win32::configure(configured);
-        setupGuest({run.image.get(),run.process.get(),run.image->tlsCallbacks()});
+        setupGuest({run.image.get(),run.process.get(),run.image->tlsCallbacks(),run.extraOptions});
       }
         if(!run.d3d12&&mapOnly()) {
             note("host-stop: execucao encerrada depois do mapeamento");

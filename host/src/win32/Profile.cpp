@@ -132,6 +132,9 @@ std::string profilePath(const uint16_t* name) {
 }
 }
 
+extern "C" uint32_t win_GetPrivateProfileSectionNamesW(uint16_t* output,uint32_t count,const uint16_t* file) {
+    return win_GetPrivateProfileStringW(nullptr,nullptr,nullptr,output,count,file);
+}
 extern "C" uint32_t win_GetPrivateProfileStringW(const uint16_t* section,const uint16_t* key,const uint16_t* fallback,uint16_t* output,uint32_t count,
                                                  const uint16_t* fileName) {
     if(!count)return 0;

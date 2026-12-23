@@ -755,7 +755,12 @@ static const char* ordinalName(const std::string& library,uint16_t ordinal) {
 }
 extern "C" void* win_GetProcAddress(void* module,const char* name) {
     if(moduleContaining(reinterpret_cast<uint64_t>(module))) {
-        if(auto address=moduleExport(reinterpret_cast<uint64_t>(module),name))return address;
+        if(auto address=moduleExport(reinterpret_cast<uint64_t>(module),name)) {
+            if(reinterpret_cast<uintptr_t>(name)>=0x10000&&
+               (!std::strcmp(name,"FH3PluginInitialize")||!std::strcmp(name,"FH2PluginInitialize")))
+                log("Extra Options: "+moduleWindowsPath(reinterpret_cast<uint64_t>(module))+" exporta "+name);
+            return address;
+        }
         log("GetProcAddress: "+(reinterpret_cast<uintptr_t>(name)<0x10000?"#"+std::to_string(reinterpret_cast<uintptr_t>(name)):std::string(name))+
             " ausente em "+moduleWindowsPath(reinterpret_cast<uint64_t>(module)));
         setLastError(ErrorProcNotFound);return nullptr;

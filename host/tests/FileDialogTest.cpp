@@ -76,6 +76,14 @@ int main(int argc,char** argv) {
     for(auto const& d:drives)mounts.push_back({std::u16string(1,d.letter)+u":",d.host});
     w32::Process process{0,0,u"E:\\PC\\FH2\\azimuth.exe","azimuth.exe",mounts,u"E:\\PC\\FH2",{}};
     process.drives=drives;w32::configure(process);
+    const uint8_t musicId[]={0x71,0xd5,0xd8,0x4b,0x19,0x6d,0xd3,0x48,0xbe,0x97,0x42,0x22,0x20,0x08,0x0e,0x43};
+    uint16_t* music=nullptr;
+    check(!win_SHGetKnownFolderPath(musicId,0,nullptr,&music)&&music&&
+          w32::hostPath(w32::fromGuest(music))==root+"/data/azimuth-ps5/music","FOLDERID_Music");
+    win_CoTaskMemFree(music);
+    uint16_t folder[32];
+    check(win_ExpandEnvironmentStringsW(w(u"T:\\Music"),folder,32)==9&&
+          w32::hostPath(w32::fromGuest(folder))==root+"/mnt/usb1/Music","USB music folder");
 
     // The browser: it opens on internal storage's azimuth-ps5; a drive opens at
     // its azimuth-ps5 when it has one, else at its root.

@@ -4,14 +4,18 @@
 // Input.cpp polls; the others are not connected.
 #include "Win32.h"
 #include "../Input.h"
+#include "../Modules.h"
 #include "GamepadAbi.h"
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 using namespace azimuth::win32;
 namespace input=azimuth::input;
+extern "C" void* win_VirtualAlloc(void* address,uint64_t size,uint32_t type,uint32_t protect);
+extern "C" int32_t win_VirtualProtect(void* address,uint64_t size,uint32_t protect,uint32_t* oldProtect);
 
 namespace {
 constexpr uint32_t Success=0,BadArguments=160,DeviceNotConnected=1167;
@@ -137,6 +141,20 @@ int32_t gamepadStatics(const void* id,void** out) {
     if(!out)return Pointer;
     *out=nullptr;
     if(!id||!(same(id,GamepadStatics)||same(id,Inspectable)||same(id,Unknown)||same(id,Agile)))return NoInterface;
+    if(azimuth::findModule("winmm")) {
+        // NoPause replaces one COM method through VirtualProtect. Keep the
+        // vtable in a guest allocation so it never modifies host image pages.
+        static std::once_flag guestVtable;
+        std::call_once(guestVtable,[]{
+            constexpr uint32_t CommitReserve=0x3000,ReadWrite=4,ReadOnly=2;
+            auto table=win_VirtualAlloc(nullptr,sizeof guestGamepadVtable,CommitReserve,ReadWrite);
+            if(!table)return;
+            std::memcpy(table,guestGamepadVtable,sizeof guestGamepadVtable);
+            uint32_t previous;
+            if(win_VirtualProtect(table,sizeof guestGamepadVtable,ReadOnly,&previous))
+                device.vtable=static_cast<const void* const*>(table);
+        });
+    }
     log("Windows.Gaming.Input: controle do PS5 entregue ao motor como Gamepad");
     *out=&statics;return Ok;
 }

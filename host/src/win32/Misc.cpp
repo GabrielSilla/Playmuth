@@ -33,6 +33,35 @@ void once(const char* what) {
 extern "C" uint16_t win_RtlCaptureStackBackTrace(uint32_t,uint32_t,void**,uint32_t* hash){if(hash)*hash=0;return 0;}
 extern "C" int32_t win_FlushInstructionCache(void*,const void*,uint64_t){return 1;}   // x86 keeps instruction caches coherent
 
+extern "C" uint32_t win_ExpandEnvironmentStringsW(const uint16_t* source,uint16_t* buffer,uint32_t size) {
+    if(!source){setLastError(ErrorInvalidParameter);return 0;}
+    auto input=fromGuest(source);
+    std::u16string result;
+    std::unique_lock<std::mutex> lock;
+    const auto& environment=dllEnvironment(lock);
+    size_t start=0;
+    while(start<input.size()) {
+        auto open=input.find(u'%',start);
+        if(open==input.npos)break;
+        auto close=input.find(u'%',open+1);
+        if(close==input.npos)break;
+        result.append(input,start,open-start);
+        auto replacement=input.substr(open,close-open+1);
+        for(const auto& variable:environment) {
+            auto key=utf16(variable.first);
+            if(win_CompareStringOrdinal(source+open+1,int32_t(close-open-1),
+                    reinterpret_cast<const uint16_t*>(key.data()),int32_t(key.size()),1)==2) {
+                replacement=utf16(variable.second);
+                break;
+            }
+        }
+        result+=replacement;
+        start=close+1;
+    }
+    result.append(input,start);
+    if(buffer&&size>result.size())std::memcpy(buffer,result.c_str(),(result.size()+1)*2);
+    return uint32_t(result.size()+1);
+}
 extern "C" uint32_t win_GetEnvironmentVariableW(const uint16_t* name,uint16_t* buffer,uint32_t size) {
     auto key=utf8(name,length(name));
     std::unique_lock<std::mutex> lock;
@@ -208,6 +237,14 @@ extern "C" uint32_t win_K32GetMappedFileNameW(void* process,void* address,uint16
     if(path.size()<3||path[1]!=u':'){setLastError(ErrorFileInvalid);return 0;}
     char16_t letter=path[0]>=u'a'&&path[0]<=u'z'?char16_t(path[0]-32):path[0];
     return copyOut(deviceOf(letter)+path.substr(2),buffer,size);
+}
+extern "C" uint32_t win_K32GetModuleBaseNameW(void* process,void* module,uint16_t* buffer,uint32_t size) {
+    if(reinterpret_cast<intptr_t>(process)!=-1){setLastError(ErrorInvalidHandle);return 0;}
+    auto const& p=azimuth::win32::process();
+    auto base=reinterpret_cast<uint64_t>(module);
+    auto path=!base||base==p.imageBase?p.modulePath:utf16(azimuth::moduleWindowsPath(base));
+    if(path.empty()){setLastError(ErrorModNotFound);return 0;}
+    return copyOut(path.substr(path.find_last_of(u"\\/")+1),buffer,size);
 }
 // "X:" for drive C (the system's) and the drives the host serves; with no
 // name, the list of them. The answer is a list ending in two nulls.
