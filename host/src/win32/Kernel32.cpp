@@ -637,6 +637,20 @@ extern "C" int32_t win_WideCharToMultiByte(uint32_t codePage,uint32_t,const uint
     std::memcpy(target,out.data(),out.size());return int32_t(out.size());
 }
 
+extern "C" int32_t win_lstrlenW(const uint16_t* text) {
+    return text?int32_t(length(text)):0;
+}
+extern "C" uint16_t* win_lstrcpyW(uint16_t* dest,const uint16_t* source) {
+    if(!dest||!source)return nullptr;
+    std::memcpy(dest,source,(length(source)+1)*sizeof(uint16_t));
+    return dest;
+}
+extern "C" int32_t win_lstrcmpW(const uint16_t* a,const uint16_t* b) {
+    return win_CompareStringOrdinal(a,-1,b,-1,0)-2;
+}
+extern "C" int32_t win_lstrcmpiW(const uint16_t* a,const uint16_t* b) {
+    return win_CompareStringOrdinal(a,-1,b,-1,1)-2;
+}
 // ---- Modules ------------------------------------------------------------
 // The engine is the only image. A library the host implements answers
 // GetModuleHandle with a handle of its own, so GetProcAddress finds its
@@ -762,7 +776,8 @@ extern "C" void* win_GetProcAddress(void* module,const char* name) {
     for(auto e=guestExports;e->name;++e)if(e->library==library->name&&std::strcmp(e->name,name)==0)return const_cast<void*>(e->address);
     // vulkan-1.dll exports every global command too, as the Windows loader does.
     if(library->name=="vulkan_1")if(void* command=win_vkGetInstanceProcAddr(nullptr,name))return command;
-    log("GetProcAddress: "+library->name+"!"+name+" ainda sem implementacao");
+    // Extra Options probes all WinMM exports once, including unused drivers.
+    if(library->name!="WINMM")log("GetProcAddress: "+library->name+"!"+name+" ainda sem implementacao");
     setLastError(ErrorProcNotFound);return nullptr;
 }
 // The engine stays mapped for the whole run and the host's libraries are not

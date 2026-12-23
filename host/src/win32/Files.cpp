@@ -507,6 +507,32 @@ extern "C" int32_t win_SetCurrentDirectoryA(const char* name) {
     auto wide=utf16(name);return win_SetCurrentDirectoryW(reinterpret_cast<const uint16_t*>(wide.c_str()));
 }
 // The temporary folder is the engine's data\tmp.
+extern "C" uint32_t win_GetTempFileNameW(const uint16_t* path,const uint16_t* prefix,uint32_t unique,uint16_t* output) {
+    if(!path||!*path||!prefix||!output){setLastError(ErrorInvalidParameter);return 0;}
+    auto base=fromGuest(path);
+    if(base.back()!=u'\\'&&base.back()!=u'/')base+=u'\\';
+    base+=fromGuest(prefix).substr(0,3);
+    static std::atomic<uint32_t> next{0};
+    for(unsigned attempt=0;attempt<65535;++attempt) {
+        uint32_t id=unique?unique:1+next.fetch_add(1)%65535;
+        char suffix[10];
+        std::snprintf(suffix,sizeof suffix,"%X.tmp",id&0xffff);
+        auto name=base+utf16(suffix);
+        if(name.size()>=260){setLastError(ErrorFilenameExcedRange);return 0;}
+        if(!unique) {
+            auto file=win_CreateFileW(reinterpret_cast<const uint16_t*>(name.c_str()),GenericWrite,0,nullptr,CreateNew,0,nullptr);
+            if(file==invalid()) {
+                if(win_GetLastError()==ErrorFileExists)continue;
+                return 0;
+            }
+            win_CloseHandle(file);
+        }
+        std::memcpy(output,name.c_str(),(name.size()+1)*sizeof(uint16_t));
+        return id;
+    }
+    setLastError(ErrorFileExists);
+    return 0;
+}
 extern "C" uint32_t win_GetTempPathW(uint32_t count,uint16_t* buffer) {
     std::u16string path=u"E:\\PC\\FH2\\data\\tmp\\";
     if(count<=path.size()||!buffer)return uint32_t(path.size()+1);
@@ -576,6 +602,7 @@ extern "C" void* win_CreateFileW(const uint16_t* name,uint32_t access,uint32_t,v
     // A game file known to be absent fails without another open on the drive.
     else if(!exists&&readOnlyContent(file->host)){failWith(missing,file->host);reportFailure("CreateFileW",file->guest);return invalid();}
     int mode=write?(read?O_RDWR:O_WRONLY):O_RDONLY;
+    if((access&FileAppendData)&&!(access&(GenericWrite|GenericAll|FileWriteData)))mode|=O_APPEND;
     switch(disposition) {
         case CreateNew:mode|=O_CREAT|O_EXCL;break;
         case CreateAlways:mode|=O_CREAT|O_TRUNC;break;
@@ -703,14 +730,20 @@ extern "C" int32_t win_WriteFile(void* handle,const void* buffer,uint32_t count,
     Descriptor d(*file);
     if(d.fd<0){setLastError(errorFromErrno(errno));return 0;}
     uint64_t start=overlapped?overlappedOffset(overlapped):file->position.load();
-    if(!overlapped&&(file->reopenFlags&O_APPEND)){struct stat info;if(!fstat(d.fd,&info))start=uint64_t(info.st_size);}
+    const bool append=file->reopenFlags&O_APPEND;
     size_t total=0;
     while(total<count) {
-        auto n=pwrite(d.fd,static_cast<const uint8_t*>(buffer)+total,count-total,off_t(start+total));
+        auto data=static_cast<const uint8_t*>(buffer)+total;
+        // O_APPEND is atomic with write. Some hosts ignore it for pwrite.
+        auto n=append?write(d.fd,data,count-total):pwrite(d.fd,data,count-total,off_t(start+total));
         if(n<0){setLastError(errorFromErrno(errno));return 0;}
+        if(!n){setLastError(ErrorInvalidData);return 0;}
         total+=size_t(n);
     }
-    if(!overlapped)file->position=start+total;
+    if(!overlapped&&total) {
+        auto end=append?lseek(d.fd,0,SEEK_CUR):off_t(start+total);
+        if(end>=0)file->position=uint64_t(end);
+    }
     if(done)*done=uint32_t(total);
     if(overlapped&&completeOverlapped(*file,overlapped,0,total,Transfer::Write)){setLastError(ErrorIoPending);return 0;}
     return 1;

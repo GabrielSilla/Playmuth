@@ -250,6 +250,7 @@ const GuestExport guestExports[]={
 #include "win32/exports.inc"
     // x64 scalar operator delete(void*) used by XG. Same ABI and heap as CRT free.
     {"msvcrt","??3@YAXPEAX@Z",(const void*)&ms_free},
+    {"ntdll","__C_specific_handler",(const void*)&ms___C_specific_handler},
     {"KERNEL32","RtlCaptureContext",(const void*)&captureContext},
     {"KERNEL32","RaiseException",(const void*)&raiseException},
     {"KERNEL32","RtlUnwindEx",(const void*)&unwindEx},

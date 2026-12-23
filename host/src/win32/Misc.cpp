@@ -73,6 +73,9 @@ extern "C" int32_t win_UnhandledExceptionFilter(void*){return 0;}   // EXCEPTION
 
 // File I/O completes at once (Files.cpp), so an OVERLAPPED is already done:
 // Internal (offset 0) is the status, InternalHigh (offset 8) the byte count.
+extern "C" int32_t win_GetOverlappedResult(void* file,void* overlapped,uint32_t* bytes,int32_t wait) {
+    return win_GetOverlappedResultEx(file,overlapped,bytes,wait?0xffffffffu:0,0);
+}
 extern "C" int32_t win_GetOverlappedResultEx(void*,void* overlapped,uint32_t* bytes,uint32_t,int32_t) {
     if(!overlapped){setLastError(ErrorInvalidParameter);return 0;}
     uint64_t status,done;

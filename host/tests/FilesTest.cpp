@@ -109,6 +109,31 @@ int main() {
     }
     for(auto h:handles)win_CloseHandle(h);
     win_CloseHandle(again);
+    {
+        auto path=guest(Count);
+        uint32_t done=0;
+        for(auto line:{"first","later"}) {
+            auto file=win_CreateFileW(w(path),4,3,nullptr,4,0,nullptr);
+            check(win_WriteFile(file,line,5,&done,nullptr)&&done==5,"FILE_APPEND_DATA com OPEN_ALWAYS");
+            win_CloseHandle(file);
+        }
+        auto file=win_CreateFileW(w(path),0x80000000,3,nullptr,3,0,nullptr);
+        char contents[10]={};
+        check(win_ReadFile(file,contents,10,&done,nullptr)&&done==10&&!std::memcmp(contents,"firstlater",10),
+              "reabrir o log preserva as mensagens anteriores");
+        win_CloseHandle(file);
+    }
+    {
+        uint16_t name[260]={},copy[260]={};
+        auto id=win_GetTempFileNameW(w(u"T:\\"),w(u"test"),0,name);
+        check(id&&win_GetFileAttributesW(name)!=0xffffffff,"GetTempFileNameW cria arquivo");
+        check(win_lstrcpyW(copy,name)==copy&&win_lstrcmpW(copy,name)==0&&win_lstrlenW(copy)>0&&
+              win_lstrcmpiW(w(u"Azimuth.exe"),w(u"azimuth.exe"))==0,"nomes UTF-16 do adaptador");
+        check(win_WritePrivateProfileStringW(w(u"Mods"),w(u"Enabled"),w(u"0x10"),name)&&
+              win_GetPrivateProfileIntW(w(u"Mods"),w(u"Enabled"),0,name)==16&&
+              win_GetPrivateProfileIntW(w(u"Mods"),w(u"Missing"),7,name)==7,"GetPrivateProfileIntW e valor padrao");
+        win_DeleteFileW(name);
+    }
     std::printf("%s\n",failures?"FALHOU":"tudo certo");
     return failures?1:0;
 }
