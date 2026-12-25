@@ -6,6 +6,8 @@
 
 ## English
 
+**FH3 expansions on this branch** — See the [Hot Wheels and Blizzard Mountain installation guide](docs/FH3_EXPANSIONS.md) for the required build, Windows conversion, PS5 setup and known issues. Use this branch's build for expansion support.
+
 Playmuth runs the [Azimuth](https://almost-there-games.itch.io/azimuth) engine on PS5 as a native homebrew app, with DualSense support for **Forza Horizon 2** and **Forza Horizon 3**.
 
 This is an independent, unofficial project. Bring your own copies of Azimuth and the game. Neither is included in the Playmuth package.
@@ -36,6 +38,8 @@ Playmuth is licensed under [GPL-3.0-or-later](LICENSE). Third-party licenses are
 ---
 
 ## Português (Brasil)
+
+**Expansões do FH3 nesta branch** — Consulte o [guia de instalação de Hot Wheels e Blizzard Mountain (em inglês)](docs/FH3_EXPANSIONS.md) para preparar os arquivos no Windows e configurar o PS5. Use a versão compilada desta branch para jogar as expansões.
 
 O Playmuth roda o motor [Azimuth](https://almost-there-games.itch.io/azimuth) no PS5 como um aplicativo homebrew nativo, com suporte ao DualSense no **Forza Horizon 2** e no **Forza Horizon 3**.
 
