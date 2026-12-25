@@ -756,7 +756,6 @@ static uint32_t windowsProtection(unsigned rights) {
 }
 static int32_t imageProtect(uint64_t base,uint64_t from,uint64_t to,uint32_t protect,uint32_t* oldProtect) {
     const bool extraOptions=base==process().imageBase&&azimuth::findModule("winmm");
-    const bool pluginWrite=protect==PageReadWrite&&to-from==Page&&azimuth::findModule("nopause");
     std::lock_guard<std::mutex> guard(imageProtectionLock);
     auto known=imageProtections.find(from);
     *oldProtect=known!=imageProtections.end()?known->second:windowsProtection(imageRights(base,from,from+Page));
@@ -764,12 +763,6 @@ static int32_t imageProtect(uint64_t base,uint64_t from,uint64_t to,uint32_t pro
     for(auto at=down(from-base,block)+base;at<to;at+=block) {
         unsigned mapped=imageRights(base,at,at+block);
         unsigned rights=mapped|unsigned(hostProtection(protect));
-        // NoPause skips an import slot if its page cannot be made writable.
-        // Adjacent code in the same native block may be running on another thread.
-        if(pluginWrite&&(mapped&PROT_EXEC)&&!(mapped&PROT_WRITE)) {
-            setLastError(5); // ERROR_ACCESS_DENIED
-            return 0;
-        }
         // Extra Options writes to Azimuth before the game starts and restores
         // the old protection before returning. Suspend execute permission for
         // the whole host block until all its guest pages have been restored.

@@ -377,6 +377,16 @@ uint64_t loadModule(const std::string& wanted) {
     auto name=baseName(wanted);
     // The adapter itself requests the system WinMM to forward timer calls.
     if(name=="winmm"&&wanted.find_first_of("\\/")!=std::string::npos)return 0;
+    // NoPause hooks desktop focus and controller APIs and crashes FH3 on PS5.
+    if(name=="nopause") {
+        log("Extra Options: NoPause desativado (incompativel com PS5)");
+        return 0;
+    }
+    // Even local playback needs Windows imports unavailable on Playmuth.
+    if(name=="groovemusicradio") {
+        log("Extra Options: GrooveMusicRadio desativado (reproducao local indisponivel)");
+        return 0;
+    }
     // Extra Options 0.6.1 requests its plugins by absolute guest path.
     // Restrict loading to the bundled binaries in the runtime's mods folder.
     struct Plugin {const char* name;const char16_t* root;size_t size;const char* digest;};
@@ -384,11 +394,7 @@ uint64_t loadModule(const std::string& wanted) {
         {"eo_garageenginerev",u"E:\\PC\\FH2\\mods\\Forza Horizon 2\\",13824,
          "ba6b6df6446c1c0d9f6045759b57e215ba00fe26b9d40e075907dffd56e98031"},
         {"eo_weathercontrol",u"E:\\PC\\FH2\\mods\\Forza Horizon 2\\",40448,
-         "5399ac6225c5a038af6bef96fa9f3224505c68f6acf91fbef4edba19d349b4c9"},
-        {"nopause",u"E:\\PC\\FH2\\mods\\Forza Horizon 3\\",54784,
-         "61cbbc4189c106cee9228c4fe226c26b1de1866afd0a9d7dc82f4ccd20878325"},
-        {"groovemusicradio",u"E:\\PC\\FH2\\mods\\Forza Horizon 3\\",1668096,
-         "0fccd8afe3367ad31cf0f934320beca635ea48c402179d1942816f6f98e9df7a"}
+         "5399ac6225c5a038af6bef96fa9f3224505c68f6acf91fbef4edba19d349b4c9"}
     };
     for(const auto& plugin:plugins) {
         if(name!=plugin.name)continue;
