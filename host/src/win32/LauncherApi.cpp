@@ -6,6 +6,7 @@
 #include <cstring>
 #include <new>
 #include "../HostHeap.h"
+#include "../Modules.h"
 #include "../guest_abi.h"
 #define EXPORT(dll,name,ret,params,args) extern "C" ret win_##name params;
 #include "exports.inc"
@@ -223,6 +224,19 @@ extern "C" int32_t win_RoGetActivationFactory(void* name,const void* id,void** o
     log("WinRT: classe nao registrada: "+(reference?utf8(reference->text,reference->size):std::string("(vazia)")));
     return int32_t(0x80040154);
 }
-extern "C" uint32_t win_timeBeginPeriod(uint32_t period){return period>=1&&period<=1000?0:97;}
+extern "C" uint32_t win_timeBeginPeriod(uint32_t period) {
+    // The first forwarded timer request follows the adapter's startup checks.
+    static std::atomic<bool> reported{false};
+    if(!reported.exchange(true)) {
+        if(auto module=azimuth::findModule("winmm")) {
+            auto status=azimuth::moduleExport(module,"Fh2TweaksStatus");
+            if(status) {
+                auto text=reinterpret_cast<const char*>(guestCall8(status,0,0,0,0,0,0,0,0));
+                if(text)log(std::string("Extra Options: ")+text);
+            }
+        }
+    }
+    return period>=1&&period<=1000?0:97;
+}
 extern "C" uint32_t win_timeEndPeriod(uint32_t period){return period>=1&&period<=1000?0:97;}
 extern "C" int32_t win_TzSpecificLocalTimeToSystemTime(const void*,const uint16_t* in,uint16_t* out){if(!in||!out)return 0;std::memcpy(out,in,16);return 1;}

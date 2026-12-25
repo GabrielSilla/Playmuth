@@ -20,7 +20,7 @@ using namespace azimuth::win32;
 
 namespace {
 constexpr uint32_t ErrorEnvvarNotFound=203;
-constexpr int32_t ENotImplemented=int32_t(0x80004001),ClassNotRegistered=int32_t(0x80040154);
+constexpr int32_t ClassNotRegistered=int32_t(0x80040154);
 void once(const char* what) {
     static std::mutex lock;static std::vector<std::string> told;
     std::lock_guard<std::mutex> guard(lock);
@@ -33,6 +33,35 @@ void once(const char* what) {
 extern "C" uint16_t win_RtlCaptureStackBackTrace(uint32_t,uint32_t,void**,uint32_t* hash){if(hash)*hash=0;return 0;}
 extern "C" int32_t win_FlushInstructionCache(void*,const void*,uint64_t){return 1;}   // x86 keeps instruction caches coherent
 
+extern "C" uint32_t win_ExpandEnvironmentStringsW(const uint16_t* source,uint16_t* buffer,uint32_t size) {
+    if(!source){setLastError(ErrorInvalidParameter);return 0;}
+    auto input=fromGuest(source);
+    std::u16string result;
+    std::unique_lock<std::mutex> lock;
+    const auto& environment=dllEnvironment(lock);
+    size_t start=0;
+    while(start<input.size()) {
+        auto open=input.find(u'%',start);
+        if(open==input.npos)break;
+        auto close=input.find(u'%',open+1);
+        if(close==input.npos)break;
+        result.append(input,start,open-start);
+        auto replacement=input.substr(open,close-open+1);
+        for(const auto& variable:environment) {
+            auto key=utf16(variable.first);
+            if(win_CompareStringOrdinal(source+open+1,int32_t(close-open-1),
+                    reinterpret_cast<const uint16_t*>(key.data()),int32_t(key.size()),1)==2) {
+                replacement=utf16(variable.second);
+                break;
+            }
+        }
+        result+=replacement;
+        start=close+1;
+    }
+    result.append(input,start);
+    if(buffer&&size>result.size())std::memcpy(buffer,result.c_str(),(result.size()+1)*2);
+    return uint32_t(result.size()+1);
+}
 extern "C" uint32_t win_GetEnvironmentVariableW(const uint16_t* name,uint16_t* buffer,uint32_t size) {
     auto key=utf8(name,length(name));
     std::unique_lock<std::mutex> lock;
@@ -73,6 +102,9 @@ extern "C" int32_t win_UnhandledExceptionFilter(void*){return 0;}   // EXCEPTION
 
 // File I/O completes at once (Files.cpp), so an OVERLAPPED is already done:
 // Internal (offset 0) is the status, InternalHigh (offset 8) the byte count.
+extern "C" int32_t win_GetOverlappedResult(void* file,void* overlapped,uint32_t* bytes,int32_t wait) {
+    return win_GetOverlappedResultEx(file,overlapped,bytes,wait?0xffffffffu:0,0);
+}
 extern "C" int32_t win_GetOverlappedResultEx(void*,void* overlapped,uint32_t* bytes,uint32_t,int32_t) {
     if(!overlapped){setLastError(ErrorInvalidParameter);return 0;}
     uint64_t status,done;
@@ -108,10 +140,11 @@ extern "C" uint32_t win_ResetWriteWatch(void* base,uint64_t size){
     watchResets.fetch_add(1,std::memory_order_relaxed);return resetWriteWatch(base,size);
 }
 
-// COM with two classes, MMDeviceEnumerator (Audio.cpp) and the WIC factory
-// (Wic.cpp); every other class is "not registered", named in the log.
+// COM with MMDeviceEnumerator (Audio.cpp), the WIC factory (Wic.cpp) and the
+// common file dialogs (FileDialog.cpp); every other class is "not registered", named in the log.
 int32_t createAudioEnumerator(const void* id,const void* want,void** out,bool& known);
 extern "C" int32_t createWicFactory(const void* id,const void* want,void** out,bool& known);   // Wic.cpp, title 1.42
+extern "C" int32_t createFileDialog(const void* id,const void* want,void** out,bool& known);   // FileDialog.cpp
 extern "C" void* win_CoTaskMemAlloc(uint64_t size){return azimuth::heapAlloc(size,16,false);}
 extern "C" void win_CoTaskMemFree(void* block){azimuth::heapFree(block);}
 extern "C" int32_t win_CoInitializeEx(void*,uint32_t){return 0;}
@@ -124,6 +157,8 @@ extern "C" int32_t win_CoCreateInstance(const void* id,void*,uint32_t,const void
     int32_t result=createAudioEnumerator(id,want,out,known);
     if(known)return result;
     result=createWicFactory(id,want,out,known);
+    if(known)return result;
+    result=createFileDialog(id,want,out,known);
     if(known)return result;
     if(out)*out=nullptr;
     static std::atomic<unsigned> reports{0};
@@ -145,11 +180,7 @@ extern "C" int32_t win_CoCreateGuid(uint8_t* guid) {
     guid[7]=uint8_t((guid[7]&0x0f)|0x40);guid[8]=uint8_t((guid[8]&0x3f)|0x80);
     return 0;
 }
-extern "C" int32_t win_SHCreateItemFromParsingName(const uint16_t* path,void*,const void*,void** out) {
-    if(out)*out=nullptr;
-    log("SHCreateItemFromParsingName: "+(path?utf8(path,length(path)):std::string("(nulo)"))+" ainda sem implementacao (E_NOTIMPL)");
-    return ENotImplemented;
-}
+// SHCreateItemFromParsingName: FileDialog.cpp.
 
 // RTL_OSVERSIONINFOW / EXW: the same Windows 10 GetVersionExW reports; NTSTATUS.
 extern "C" int32_t win_RtlGetVersion(void* info) {
@@ -207,12 +238,24 @@ extern "C" uint32_t win_K32GetMappedFileNameW(void* process,void* address,uint16
     char16_t letter=path[0]>=u'a'&&path[0]<=u'z'?char16_t(path[0]-32):path[0];
     return copyOut(deviceOf(letter)+path.substr(2),buffer,size);
 }
+extern "C" uint32_t win_K32GetModuleBaseNameW(void* process,void* module,uint16_t* buffer,uint32_t size) {
+    if(reinterpret_cast<intptr_t>(process)!=-1){setLastError(ErrorInvalidHandle);return 0;}
+    auto const& p=azimuth::win32::process();
+    auto base=reinterpret_cast<uint64_t>(module);
+    auto path=!base||base==p.imageBase?p.modulePath:utf16(azimuth::moduleWindowsPath(base));
+    if(path.empty()){setLastError(ErrorModNotFound);return 0;}
+    return copyOut(path.substr(path.find_last_of(u"\\/")+1),buffer,size);
+}
 // "X:" for drive C (the system's) and the drives the host serves; with no
 // name, the list of them. The answer is a list ending in two nulls.
 extern "C" uint32_t win_QueryDosDeviceW(const uint16_t* name,uint16_t* buffer,uint32_t size) {
     std::u16string drives=u"C";
-    for(auto const& m:azimuth::win32::process().mounts)
-        if(m.guest.size()>=2&&m.guest[1]==u':'&&drives.find(m.guest[0])==std::u16string::npos)drives+=m.guest[0];
+    for(auto const& m:azimuth::win32::process().mounts) {
+        if(m.guest.size()<2||m.guest[1]!=u':'||drives.find(m.guest[0])!=std::u16string::npos)continue;
+        auto drive=azimuth::win32::driveOf(m.guest[0]);
+        if(drive&&m.guest.size()==2&&!azimuth::win32::driveReady(*drive))continue;
+        drives+=m.guest[0];
+    }
     std::u16string out;
     if(!name){for(auto d:drives){out+=d;out+=u':';out+=u'\0';}}
     else {

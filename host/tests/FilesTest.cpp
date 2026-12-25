@@ -70,6 +70,25 @@ int main() {
     auto mapping=win_CreateFileMappingW(handles[200],nullptr,2,0,0,nullptr);
     auto view=mapping?static_cast<uint32_t*>(win_MapViewOfFile(mapping,4,0,0,0)):nullptr;
     check(view&&view[0]==200&&view[2]==200*13,"mapeamento lê pelo cache");
+    // Event-only asynchronous reads, including a request crossing EOF.
+    {
+        auto file=win_CreateFileW(w(guest(7)),0x80000000,1,nullptr,3,0x40000000,nullptr);
+        auto event=win_CreateEventW(nullptr,1,0,nullptr);
+        uint64_t request[4]={0,0,12,reinterpret_cast<uint64_t>(event)};
+        uint32_t values[2]={},bytes=0;
+        bool pending=!win_ReadFile(file,values,sizeof values,nullptr,request)&&win_GetLastError()==997;
+        check(pending&&win_WaitForSingleObject(event,0)==0&&
+              win_GetOverlappedResultEx(file,request,&bytes,0,0)&&bytes==4&&values[0]==0xabcd,
+              "leitura assincrona parcial: evento e numero de bytes");
+        win_ResetEvent(event);
+        request[2]=0;
+        pending=!win_ReadFile(file,values,sizeof values,nullptr,request)&&win_GetLastError()==997;
+        check(pending&&win_WaitForSingleObject(event,0)==0&&
+              win_GetOverlappedResultEx(file,request,&bytes,0,0)&&bytes==8&&values[1]==49,
+              "leitura assincrona completa com evento");
+        win_CloseHandle(event);
+        win_CloseHandle(file);
+    }
     // An I/O completion port (title 1.16): a read on a bound handle answers
     // ERROR_IO_PENDING and its completion arrives on the port with the key.
     {
@@ -90,6 +109,31 @@ int main() {
     }
     for(auto h:handles)win_CloseHandle(h);
     win_CloseHandle(again);
+    {
+        auto path=guest(Count);
+        uint32_t done=0;
+        for(auto line:{"first","later"}) {
+            auto file=win_CreateFileW(w(path),4,3,nullptr,4,0,nullptr);
+            check(win_WriteFile(file,line,5,&done,nullptr)&&done==5,"FILE_APPEND_DATA com OPEN_ALWAYS");
+            win_CloseHandle(file);
+        }
+        auto file=win_CreateFileW(w(path),0x80000000,3,nullptr,3,0,nullptr);
+        char contents[10]={};
+        check(win_ReadFile(file,contents,10,&done,nullptr)&&done==10&&!std::memcmp(contents,"firstlater",10),
+              "reabrir o log preserva as mensagens anteriores");
+        win_CloseHandle(file);
+    }
+    {
+        uint16_t name[260]={},copy[260]={};
+        auto id=win_GetTempFileNameW(w(u"T:\\"),w(u"test"),0,name);
+        check(id&&win_GetFileAttributesW(name)!=0xffffffff,"GetTempFileNameW cria arquivo");
+        check(win_lstrcpyW(copy,name)==copy&&win_lstrcmpW(copy,name)==0&&win_lstrlenW(copy)>0&&
+              win_lstrcmpiW(w(u"Azimuth.exe"),w(u"azimuth.exe"))==0,"nomes UTF-16 do adaptador");
+        check(win_WritePrivateProfileStringW(w(u"Mods"),w(u"Enabled"),w(u"0x10"),name)&&
+              win_GetPrivateProfileIntW(w(u"Mods"),w(u"Enabled"),0,name)==16&&
+              win_GetPrivateProfileIntW(w(u"Mods"),w(u"Missing"),7,name)==7,"GetPrivateProfileIntW e valor padrao");
+        win_DeleteFileW(name);
+    }
     std::printf("%s\n",failures?"FALHOU":"tudo certo");
     return failures?1:0;
 }

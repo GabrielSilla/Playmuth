@@ -47,6 +47,16 @@ int main() {
     calls=0;
     check(win__initterm_e(table,table+2)==0&&calls==1,"_initterm_e sem falhas devolve 0");
 
+    // Legacy MSVCRT calls used by the FH2 weather plugin.
+    {
+        uint16_t wide[8]={1,1,1,1,1};
+        check(win_wcsncpy(wide,w(u"abc"),5)==wide&&wide[4]==0&&win_wcscmp(wide,w(u"abc"))==0&&
+              win_wcschr(wide,'b')==wide+1&&win_wcschr(wide,0)==wide+3,"wcsncpy, wcscmp e wcschr");
+        uint64_t args[]={slot(u"fog"),7};
+        check(win__vsnwprintf(wide,8,w(u"%s %d"),args)==5&&text(wide)==u"fog 7","_vsnwprintf com %s largo");
+        char bytes[4]={0,0,0,'!'};
+        check(win__vsnprintf(bytes,3,"%04d",args+1)==-1&&!std::memcmp(bytes,"000!",4),"_vsnprintf truncado sem NUL");
+    }
     // Secure strings.
     char small[6];
     check(win_strcpy_s(small,sizeof small,"abcde")==0&&!std::strcmp(small,"abcde"),"strcpy_s cabe");
@@ -156,6 +166,14 @@ int main() {
     // Libraries the game loads by name and Winsock by ordinal.
     auto ucrt=win_LoadLibraryExW(w(u"ucrtbase.dll"),nullptr,0);
     check(ucrt&&win_GetProcAddress(ucrt,"_initterm_e"),"ucrtbase.dll servido pelo msvcrt do host");
+    auto crt=win_LoadLibraryA("msvcrt.dll");
+    using Delete=void (__attribute__((ms_abi)) *)(void*);
+    auto scalarDelete=reinterpret_cast<Delete>(win_GetProcAddress(crt,"??3@YAXPEAX@Z"));
+    check(crt&&scalarDelete,"msvcrt.dll exporta operator delete para XG");
+    if(scalarDelete) {
+        scalarDelete(win_malloc(128));
+        scalarDelete(nullptr);
+    }
     auto winsock=win_LoadLibraryExW(w(u"WS2_32.dll"),nullptr,0);
     check(winsock&&win_GetProcAddress(winsock,reinterpret_cast<const char*>(uintptr_t(23)))==win_GetProcAddress(winsock,"socket"),"ws2_32 #23 e socket");
     auto combase=win_LoadLibraryExW(w(u"combase.dll"),nullptr,0);
