@@ -17,10 +17,11 @@ CFLAGS := -O2 -std=gnu11 -Wall -Wextra -Werror
 GUEST_ABI_FLAGS := -target x86_64-pc-freebsd12 -fPIC
 # Vulkan 1.4.354 headers (third_party/vulkan/README.md) for the adapters.
 VULKAN_INCLUDE := -Ithird_party/vulkan
-SOURCES := src/main.cpp src/PeImage.cpp src/Image.cpp src/Teb.cpp src/Platform.cpp src/Sha256.cpp src/win32/Kernel32.cpp src/win32/LauncherApi.cpp src/win32/Locale.cpp src/win32/Exceptions.cpp src/win32/Handles.cpp src/win32/Files.cpp src/win32/Profile.cpp src/win32/Threads.cpp src/GuestThreads.cpp src/win32/Memory.cpp src/win32/WriteWatch.cpp src/win32/VectoredExceptions.cpp src/win32/User32.cpp src/win32/D3d12.cpp src/win32/Bcrypt.cpp src/win32/Gdi.cpp src/win32/Msvcrt.cpp src/win32/Advapi32.cpp src/win32/Misc.cpp src/gfx/Font.cpp src/gfx/Png.cpp src/gfx/VideoOut.cpp src/gpu/Radv.cpp src/gpu/Vulkan.cpp src/gpu/D3d12Check.cpp src/gpu/Dxgi.cpp src/gpu/SwapChain.cpp src/Modules.cpp src/HostHeap.cpp src/Input.cpp src/win32/Desktop.cpp src/win32/Audio.cpp src/win32/D3dCompiler.cpp src/win32/Wic.cpp src/win32/XAudio2.cpp src/win32/Xinput.cpp src/win32/Fibers.cpp src/win32/Dwrite.cpp
+SOURCES := src/main.cpp src/PeImage.cpp src/Image.cpp src/Teb.cpp src/Platform.cpp src/Sha256.cpp src/win32/Kernel32.cpp src/win32/LauncherApi.cpp src/win32/Locale.cpp src/win32/Exceptions.cpp src/win32/Handles.cpp src/win32/Files.cpp src/win32/Profile.cpp src/win32/Threads.cpp src/GuestThreads.cpp src/win32/Memory.cpp src/win32/WriteWatch.cpp src/win32/VectoredExceptions.cpp src/win32/User32.cpp src/win32/D3d12.cpp src/win32/Bcrypt.cpp src/win32/Gdi.cpp src/win32/Msvcrt.cpp src/win32/Advapi32.cpp src/win32/Misc.cpp src/gfx/Font.cpp src/gfx/Png.cpp src/gfx/VideoOut.cpp src/gpu/Radv.cpp src/gpu/Vulkan.cpp src/gpu/D3d12Check.cpp src/gpu/Dxgi.cpp src/gpu/SwapChain.cpp src/Modules.cpp src/HostHeap.cpp src/Input.cpp src/win32/Desktop.cpp src/win32/Audio.cpp src/win32/D3dCompiler.cpp src/win32/Wic.cpp src/win32/XAudio2.cpp src/win32/Xinput.cpp src/win32/Fibers.cpp src/win32/Dwrite.cpp src/win32/Storage.cpp src/win32/FileDialog.cpp src/win32/FolderBrowser.cpp
+SOURCES += src/Fh3Expansions.cpp
 HEADERS := $(wildcard src/*.h src/win32/*.h src/win32/*.inc src/gfx/*.h src/gpu/*.h)
-ABI_PS5 := build/ps5/guest_abi.o build/ps5/vulkan_abi.o build/ps5/dxgi_abi.o build/ps5/audio_abi.o build/ps5/wic_abi.o build/ps5/xaudio2_abi.o build/ps5/dwrite_abi.o build/ps5/gamepad_abi.o
-ABI_LINUX := build/linux/guest_abi.o build/linux/vulkan_abi.o build/linux/dxgi_abi.o build/linux/audio_abi.o build/linux/wic_abi.o build/linux/xaudio2_abi.o build/linux/dwrite_abi.o build/linux/gamepad_abi.o
+ABI_PS5 := build/ps5/guest_abi.o build/ps5/vulkan_abi.o build/ps5/dxgi_abi.o build/ps5/audio_abi.o build/ps5/wic_abi.o build/ps5/xaudio2_abi.o build/ps5/dwrite_abi.o build/ps5/gamepad_abi.o build/ps5/filedialog_abi.o
+ABI_LINUX := build/linux/guest_abi.o build/linux/vulkan_abi.o build/linux/dxgi_abi.o build/linux/audio_abi.o build/linux/wic_abi.o build/linux/xaudio2_abi.o build/linux/dwrite_abi.o build/linux/gamepad_abi.o build/linux/filedialog_abi.o
 
 ifdef PS5_PAYLOAD_SDK
 include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
@@ -63,6 +64,10 @@ build/ps5/gamepad_abi.o: src/win32/gamepad_abi.c src/win32/GamepadAbi.h
 	mkdir -p build/ps5
 	$(CC) $(CFLAGS) $(GUEST_ABI_FLAGS) -c -o $@ src/win32/gamepad_abi.c
 
+build/ps5/filedialog_abi.o: src/win32/filedialog_abi.c src/win32/FileDialogAbi.h
+	mkdir -p build/ps5
+	$(CC) $(CFLAGS) $(GUEST_ABI_FLAGS) -c -o $@ src/win32/filedialog_abi.c
+
 $(ELF): $(SOURCES) $(HEADERS) $(ABI_PS5)
 	$(CXX) $(CXXFLAGS) -o $@ $(SOURCES) $(ABI_PS5)
 
@@ -101,6 +106,10 @@ build/linux/gamepad_abi.o: src/win32/gamepad_abi.c src/win32/GamepadAbi.h
 	mkdir -p build/linux
 	cc $(CFLAGS) -c -o $@ src/win32/gamepad_abi.c
 
+build/linux/filedialog_abi.o: src/win32/filedialog_abi.c src/win32/FileDialogAbi.h
+	mkdir -p build/linux
+	cc $(CFLAGS) -c -o $@ src/win32/filedialog_abi.c
+
 $(LINUX): $(SOURCES) $(HEADERS) $(ABI_LINUX)
 	c++ $(CXXFLAGS) -o $@ $(SOURCES) $(ABI_LINUX) -lpthread -ldl
 
@@ -130,6 +139,21 @@ build/linux/files-test: tests/FilesTest.cpp $(filter-out src/main.cpp,$(SOURCES)
 test-files: build/linux/files-test
 	./build/linux/files-test
 
+# The console's storage roots as drive letters (fake roots under /tmp)
+build/linux/storage-test: tests/StorageTest.cpp $(filter-out src/main.cpp,$(SOURCES)) $(HEADERS) $(ABI_LINUX)
+	c++ $(CXXFLAGS) -o $@ tests/StorageTest.cpp $(filter-out src/main.cpp,$(SOURCES)) $(ABI_LINUX) -lpthread -ldl
+
+test-storage: build/linux/storage-test
+	./build/linux/storage-test
+
+# The common file dialog through its Windows vtables, the browser behind it,
+# and a picture of the browser (build/linux/browser.png)
+build/linux/file-dialog-test: tests/FileDialogTest.cpp $(filter-out src/main.cpp,$(SOURCES)) $(HEADERS) $(ABI_LINUX)
+	c++ $(CXXFLAGS) -DFILE_DIALOG_TEST -o $@ tests/FileDialogTest.cpp $(filter-out src/main.cpp,$(SOURCES)) $(ABI_LINUX) -lpthread -ldl
+
+test-file-dialog: build/linux/file-dialog-test
+	./build/linux/file-dialog-test
+
 # Windows and GDI checks plus a 1920x1080 test picture (fonts from /mnt/c/Windows/Fonts)
 build/linux/gdi-test: tests/GdiTest.cpp $(filter-out src/main.cpp,$(SOURCES)) $(HEADERS) $(ABI_LINUX)
 	c++ $(CXXFLAGS) -o $@ tests/GdiTest.cpp $(filter-out src/main.cpp,$(SOURCES)) $(ABI_LINUX) -lpthread -ldl
@@ -147,7 +171,7 @@ test-vulkan: build/linux/vulkan-test
 clean:
 	rm -rf build $(ELF) $(LINUX) host.txt
 
-.PHONY: all send linux test-linux test-gdi test-memory test-wic test-files test-vulkan clean
+.PHONY: all send linux test-linux test-gdi test-memory test-wic test-files test-storage test-file-dialog test-vulkan clean
 
 # Wait semantics and concurrent address wakeups.
 build/linux/threads-test: tests/ThreadsTest.cpp $(filter-out src/main.cpp,$(SOURCES)) $(HEADERS) $(ABI_LINUX)

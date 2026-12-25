@@ -22,6 +22,10 @@ void* buildImportStubs(uint32_t firstSlot,size_t count);
 // from files are searched for. Returns the module's base, or 0 with the
 // reason logged.
 uint64_t loadModule(const std::string& name);
+// Bind the optional Azimuth WinMM adapter before mapping the engine. Its
+// process attach must wait until the main guest thread has a TEB.
+uint64_t mapExtraOptions(const std::string& engineDirectory);
+bool attachExtraOptions(uint64_t base);
 // The loaded module containing `address` (a handle is its base): its base, or 0.
 uint64_t moduleContaining(uint64_t address);
 // A loaded module by name, or 0.

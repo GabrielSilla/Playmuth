@@ -6,6 +6,7 @@
 // stop: the engine threads end in their host frames and the host returns
 // from main, as the probe that ran on the console does.
 #include "GuestThreads.h"
+#include "Fh3Expansions.h"
 #include "HostHeap.h"
 #include "Image.h"
 #include "Modules.h"
@@ -185,6 +186,8 @@ struct Run {
     // Written by the main engine thread before it sets mainDone.
     std::string error;
     bool entryReturned=false;
+    uint64_t extraOptions=0;
+    bool supportsFh3Expansions=false;
     // host --d3d12: the D3D12 check on the main thread instead of the engine.
     bool d3d12=false;uint32_t checkCode=1;
     std::atomic<bool> mainDone{false};
@@ -209,6 +212,8 @@ void* implemented(const Import& item) {
     auto library=libraryName(item.library);
     auto symbol=item.byOrdinal?ordinalName(library,item.ordinal):item.symbol;
     if(symbol.empty())return nullptr;
+    if(run.extraOptions&&library=="winmm")
+        if(auto address=moduleExport(run.extraOptions,symbol.c_str()))return address;
     for(auto e=guestExports;e->name;++e)
         if(libraryName(e->library)==library&&symbol==e->name)return const_cast<void*>(e->address);
     return nullptr;
@@ -273,7 +278,13 @@ void* guestMain(void*) {
         }else {
             note("Etapa 4: thread principal do motor "+std::to_string(id)+"; chamando o entry point ORIGINAL ("+
                  describe(reinterpret_cast<uint64_t>(run.image->entryAddress()))+")");
-            auto outcome=runAsGuest(id,true,MainStackSize,[]()->uint32_t{guestCallEntry(run.image->entryAddress());return 0;});
+            auto outcome=runAsGuest(id,true,MainStackSize,[]()->uint32_t{
+                if(run.extraOptions&&!attachExtraOptions(run.extraOptions))
+                    win32::stopGuest("Extra Options: falha ao inicializar winmm.dll");
+                if(run.supportsFh3Expansions)registerFh3Expansions();
+                guestCallEntry(run.image->entryAddress());
+                return 0;
+            });
             if(outcome.end==GuestEnd::Returned){run.entryReturned=true;note("Entry point do motor retornou; revisar o log antes de considerar sucesso");}
         }
     }catch(std::exception const& e){run.error=e.what();}
@@ -365,7 +376,7 @@ int main(int argc,char** argv) {
         // thread loads vkd3d-proton's d3d12.dll as the engine would.
         run.process=std::make_unique<ProcessBlock>(0);
         // C:\azimuth is the report folder: vkd3d-proton keeps its pipeline cache there.
-        win32::configure({0,0,u"C:\\azimuth\\d3d12-check.exe","d3d12-check.exe",{{u"C:\\azimuth",platform::reportDir()}},u"C:\\azimuth"});
+        win32::configure({0,0,u"C:\\azimuth\\d3d12-check.exe","d3d12-check.exe",{{u"C:\\azimuth",platform::reportDir()}},u"C:\\azimuth",{}});
         setupGuest({nullptr,run.process.get(),{}});
       }else {
         auto path=findEngine(argc,argv);
@@ -374,7 +385,11 @@ int main(int argc,char** argv) {
         run.parsed=std::make_unique<PeImage>(std::move(bytes));
         note("Etapa 1: validar SHA-256, layout e load config do motor");
         auto& engineProfile=validateProfile(*run.parsed);
+        run.supportsFh3Expansions=std::strcmp(engineProfile.version,"1.0.4")==0;
         note("Perfil do motor: Azimuth "+std::string(engineProfile.version));
+        auto slash=path.find_last_of('/');
+        auto engineDir=slash==std::string::npos?".":path.substr(0,slash);
+        run.extraOptions=mapExtraOptions(engineDir);
         auto stubs=static_cast<uint8_t*>(buildImportStubs(0,run.parsed->imports.size()));
         note("Etapa 2: mapear e relocar o motor (TLS estatico no slot 0)");
         unsigned bound=0;
@@ -393,13 +408,17 @@ int main(int argc,char** argv) {
              " imports implementados pelo host; os demais sao paradas de diagnostico");
         // The engine sees its folder as E:\PC\FH2, where it was on the Xbox's
         // drive; when that folder is <drive>/PC/FH2, the drive is E:\ too.
-        auto engineDir=path.substr(0,path.find_last_of('/'));
         std::vector<win32::Mount> mounts{{u"E:\\PC\\FH2",engineDir}};
         if(engineDir.size()>7&&engineDir.compare(engineDir.size()-7,7,"/PC/FH2")==0)
             mounts.push_back({u"E:",engineDir.substr(0,engineDir.size()-7)});
         for(auto const& mount:mounts)note("Unidade: "+win32::utf8(reinterpret_cast<const uint16_t*>(mount.guest.data()),mount.guest.size())+" -> "+mount.host);
-        win32::configure({run.image->base(),run.image->size(),u"E:\\PC\\FH2\\azimuth.exe","azimuth.exe",mounts,u"E:\\PC\\FH2"});
-        setupGuest({run.image.get(),run.process.get(),run.image->tlsCallbacks()});
+        auto drives=win32::storageDrives("");
+        for(auto const& d:drives)mounts.push_back({std::u16string(1,d.letter)+u":",d.host});
+        note("Armazenamento:"+win32::storageReport(drives,"/mnt"));
+        win32::Process configured{run.image->base(),run.image->size(),u"E:\\PC\\FH2\\azimuth.exe","azimuth.exe",mounts,u"E:\\PC\\FH2",{}};
+        configured.drives=drives;
+        win32::configure(configured);
+        setupGuest({run.image.get(),run.process.get(),run.image->tlsCallbacks(),run.extraOptions});
       }
         if(!run.d3d12&&mapOnly()) {
             note("host-stop: execucao encerrada depois do mapeamento");
