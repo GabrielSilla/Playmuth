@@ -248,7 +248,12 @@ void onFault(int number,siginfo_t* info,void* context) {
     if(number==SIGSEGV&&current&&win32::dispatchAccessViolation(reinterpret_cast<uint64_t>(info->si_addr),(err&16)?8:(err&2)?1:0,context)){
         inFault=false;return;
     }
-    if(number==SIGSEGV&&current&&!(err&18)&&recoverExtraOptionsRead(rip,rsp,context)){
+    // PS5 reports a noncanonical source pointer as SIGBUS (FreeBSD
+    // T_PROTFLT), with si_addr pointing at the byte load itself. Restrict
+    // this case to that load, since the adjacent store has the same trap.
+    const bool probeBusFault=number==SIGBUS&&trap==9&&err==0&&
+        rip==setup.extraOptions+0x1e60&&reinterpret_cast<uintptr_t>(info->si_addr)==rip;
+    if(current&&((number==SIGSEGV&&!(err&18))||probeBusFault)&&recoverExtraOptionsRead(rip,rsp,context)){
         inFault=false;return;
     }
     // Forza Horizon 2's States::StopTimeOfDay (title 1.23): it marks the time
