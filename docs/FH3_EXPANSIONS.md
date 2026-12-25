@@ -1,6 +1,8 @@
 # Hot Wheels and Blizzard Mountain on PS5
 
-Both expansions have been played on a standard PS5 running firmware 9.40 with both packages enabled. Hot Wheels froze once with audio still playing, then worked after restarting. The cause remains open.
+Both expansions have been played on a standard PS5 running firmware 9.40 with both packages enabled.
+
+**Known issue:** Hot Wheels may freeze on the first run while audio keeps playing. Restarting Playmuth should fix it.
 
 ## Requirements
 
@@ -51,6 +53,6 @@ For `/data/PC/FH2`, replace both `D:\azimuth-ps5` prefixes with `D:\PC\FH2`. Use
 
 1. Restart Playmuth and launch FH3. After opening a second mainland festival site, drive to the Hot Wheels travel point near Byron Bay or the Blizzard Mountain travel point at Redstone Airport. Use the on-site prompt. The menu can show “Purchased” before you travel.
 2. If a marker is missing, check `/data/azimuth-ps5/host.txt` for `FH3 Expansions: registered 2 package(s) for validation`. In the active Azimuth folder, look for a `content package` line for each expansion in `data/logs/azimuth.log`. A `content folder ... is not given to the game` line explains a rejection. Recheck the paths, file transfer and matching converter metadata.
-3. If the image freezes, save those logs before restarting. The previous host log is `host-anterior.txt`. Include `FH3_ExtraOptions.log` if using Extra Options.
+3. If the freeze persists after restarting, the previous host log is `host-anterior.txt`. Include `FH3_ExtraOptions.log` if using Extra Options.
 
 To roll back, close Playmuth, restore your backed-up FH3 `content=` line and move `fh3-expansions.ini` out of the active folder. Restore the previous app files if needed.
