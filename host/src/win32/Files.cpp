@@ -188,6 +188,8 @@ int openCached(const std::string& path,int flags) {
         if(fd>=0||errno!=EMFILE||!evictOne())return fd;
     }
 }
+bool readOnlyContent(const std::string& host);
+uint32_t cacheIdOf(const std::string& host);
 // The file's descriptor for one operation (opened again if the cache let it go).
 struct Descriptor {
     File& file;int fd=-1;
@@ -195,7 +197,10 @@ struct Descriptor {
         std::lock_guard<std::mutex> guard(descriptorsLock);
         if(file.fd<0) {
             file.fd=openCached(file.host,file.reopenFlags);
-            if(file.fd>=0)cached.push_back(&file);
+            if(file.fd>=0){
+                if(file.cacheId)file.cacheId=cacheIdOf(file.host);
+                cached.push_back(&file);
+            }
         }
         fd=file.fd;
         if(fd>=0){++file.users;file.lastUse=++useClock;}
@@ -208,6 +213,9 @@ bool openFirst(File& file,int flags) {
     std::lock_guard<std::mutex> guard(descriptorsLock);
     file.fd=openCached(file.host,flags);
     if(file.fd<0)return false;
+    // Pair the descriptor with its generation before a replacement can
+    // invalidate it. Readers already holding the old descriptor keep its ID.
+    if(!file.directory&&readOnlyContent(file.host))file.cacheId=cacheIdOf(file.host);
     file.reopenFlags=flags&~(O_CREAT|O_TRUNC|O_EXCL);
     cached.push_back(&file);file.lastUse=++useClock;
     return true;
@@ -270,6 +278,9 @@ int statOf(const std::string& host,struct stat& info) {
         auto found=statCache.find(key);
         if(found!=statCache.end()){info=found->second.second;return found->second.first;}
     }
+    // Keep a concurrent replacement from publishing stale metadata after
+    // invalidation. Cache hits above never need the descriptor lock.
+    std::lock_guard<std::mutex> guard(descriptorsLock);
     struct stat fresh{};
     int error=stat(host.c_str(),&fresh)?errno:0;
     {std::lock_guard<std::mutex> guard(statLock);statCache[key]={error,fresh};}
@@ -657,11 +668,8 @@ extern "C" void* win_CreateFileW(const uint16_t* name,uint32_t access,uint32_t,v
     }
     if((mode&O_CREAT)&&!write)mode=(mode&~O_RDONLY)|O_RDWR;
     if(!openFirst(*file,mode)){if(errno==EMFILE)reportDescriptors();failWith(errno,file->host);reportFailure("CreateFileW",file->guest);return invalid();}
-    // Any game file, whatever access it was opened with (title 1.22: the
-    // reads that mattered missed the cache when only read-only opens used it).
     file->access=access;
     file->asynchronous=(flags&FlagOverlapped)!=0;
-    if(readOnlyContent(file->host))file->cacheId=cacheIdOf(file->host);
     file->deleteOnClose=flags&FlagDeleteOnClose;
     setLastError(exists&&(disposition==CreateAlways||disposition==OpenAlways)?ErrorAlreadyExists:ErrorSuccess);
     return addHandle(file);
@@ -903,7 +911,10 @@ extern "C" int32_t win_SetFileInformationByHandle(void* handle,uint32_t kind,voi
         auto guest=fullPath(target);auto host=hostPath(guest);if(host.empty())return 0;
         struct stat existing;
         if(!(replace&1)&&stat(host.c_str(),&existing)==0){setLastError(ErrorAlreadyExists);return 0;}
+        std::lock_guard<std::mutex> guard(descriptorsLock);
         if(rename(file->host.c_str(),host.c_str())){failWith(errno,host);return 0;}
+        forgetPath(file->host);
+        forgetPath(host);
         file->guest=guest;file->host=host;return 1;
     }
     log("SetFileInformationByHandle: classe "+std::to_string(kind)+" ainda sem implementacao");
@@ -942,6 +953,7 @@ extern "C" int32_t win_RemoveDirectoryW(const uint16_t* name) {
 }
 extern "C" int32_t win_DeleteFileW(const uint16_t* name) {
     std::u16string guest;std::string host;if(!resolve(name,guest,host))return 0;
+    std::lock_guard<std::mutex> guard(descriptorsLock);
     if(unlink(host.c_str())){failWith(errno,host);return 0;}
     forgetPath(host);
     return 1;
@@ -952,9 +964,13 @@ extern "C" int32_t win_MoveFileExW(const uint16_t* from,const uint16_t* to,uint3
     if(!resolve(from,fromGuest,fromHost)||!resolve(to,toGuest,toHost))return 0;
     struct stat existing;
     if(!(flags&ReplaceExisting)&&stat(toHost.c_str(),&existing)==0){setLastError(ErrorAlreadyExists);return 0;}
+    std::unique_lock<std::mutex> guard(descriptorsLock);
     if(rename(fromHost.c_str(),toHost.c_str())!=0) {
         if(errno!=EXDEV||!(flags&CopyAllowed)){failWith(errno,fromHost);return 0;}
-        if(int error=copyContents(fromHost,toHost,false)){setLastError(errorFromErrno(error));return 0;}
+        guard.unlock();
+        int error=copyContents(fromHost,toHost,false);
+        guard.lock();
+        if(error){forgetPath(toHost);setLastError(errorFromErrno(error));return 0;}
         unlink(fromHost.c_str());
     }
     forgetPath(fromHost);
