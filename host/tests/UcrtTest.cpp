@@ -61,8 +61,9 @@ int main() {
         check(win_mbsrtowcs(wide,&input,1,nullptr)==1&&*input=='\xff',"mbsrtowcs parcial");
         check(win_mbsrtowcs(wide,&input,2,nullptr)==1&&!input&&wide[0]==255&&!wide[1]&&wide[2]==123,"mbsrtowcs retoma e termina");
         char byte=0;
-        int32_t written=0;
+        uint64_t written=UINT64_MAX;
         check(!win_wcrtomb_s(&written,&byte,1,255,nullptr)&&written==1&&uint8_t(byte)==255,"wcrtomb_s no locale C");
+        check(win_wcrtomb_s(&written,&byte,1,256,nullptr)==42&&written==UINT64_MAX,"wcrtomb_s erro de 64 bits");
         check(win_wcrtomb(&byte,256,nullptr)==UINT64_MAX&&*win__errno()==42,"wcrtomb EILSEQ");
     }
     {

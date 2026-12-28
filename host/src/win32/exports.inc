@@ -514,7 +514,7 @@ EXPORT(msvcrt, mbrlen, uint64_t, (const char* src, uint64_t count, void* state),
 EXPORT(msvcrt, _mbtowc_l, int32_t, (uint16_t* out, const char* src, uint64_t count, void* locale), (out,src,count,locale))
 EXPORT(msvcrt, mbsrtowcs, uint64_t, (uint16_t* out, const char** src, uint64_t count, void* state), (out,src,count,state))
 EXPORT(msvcrt, wcrtomb, uint64_t, (char* out, uint16_t wc, void* state), (out,wc,state))
-EXPORT(msvcrt, wcrtomb_s, int32_t, (int32_t* written, char* out, uint64_t size, uint16_t wc, void* state), (written,out,size,wc,state))
+EXPORT(msvcrt, wcrtomb_s, int32_t, (uint64_t* written, char* out, uint64_t size, uint16_t wc, void* state), (written,out,size,wc,state))
 EXPORT(msvcrt, _errno, int32_t*, (void), ())
 EXPORT(msvcrt, _initterm, void, (void* const* first, void* const* last), (first, last))
 EXPORT(msvcrt, _amsg_exit, void, (int32_t code), (code))

@@ -336,7 +336,7 @@ extern "C" uint64_t win_wcrtomb(char* out,uint16_t wc,void*) {
     *out=static_cast<char>(wc);
     return 1;
 }
-extern "C" int32_t win_wcrtomb_s(int32_t* written,char* out,uint64_t size,uint16_t wc,void* state) {
+extern "C" int32_t win_wcrtomb_s(uint64_t* written,char* out,uint64_t size,uint16_t wc,void* state) {
     if(written)*written=-1;
     if(!out&&size)return lastErrno=EINVAL;
     if(out&&!size)return lastErrno=ERANGE;
