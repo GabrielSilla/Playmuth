@@ -91,8 +91,15 @@ void mountFh2ModFolder() {
                                             folder,1024,wide(u"E:\\PC\\FH2\\data\\azimuth.ini"));
     if(!count||count>=1023)return;
     auto guest=fullPath(fromGuest(folder));
-    auto media=hostPath(guest+u"\\media\\Stripped\\StringTables");
-    if(media.empty()||access(media.c_str(),F_OK))return;
+    // The launcher can store either the package folder or Mount itself.
+    auto hasMedia=[](const std::u16string& root){
+        auto media=hostPath(root+u"\\media\\Stripped\\StringTables");
+        return !media.empty()&&access(media.c_str(),F_OK)==0;
+    };
+    if(!hasMedia(guest)){
+        guest=fullPath(guest+u"\\Mount");
+        if(!hasMedia(guest))return;
+    }
     auto path=hostPath(guest);
     if(path.empty())return;
     current.mounts.insert(current.mounts.begin(),Mount{mount,path});
