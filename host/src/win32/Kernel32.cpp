@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -66,7 +67,13 @@ static void mountGeneratedCars() {
         return name.size()>4&&name.compare(name.size()-4,4,".zip")==0;
     }))return;
     entries.clear();
-    if(!listFolder(hostPath(cars),entries,error))return;
+    auto destination=hostPath(cars);
+    if(destination.empty())return;
+    if(!listFolder(destination,entries,error)){
+        // Console opendir can report EPERM even for a missing directory.
+        struct stat info{};
+        if(stat(destination.c_str(),&info)==0||errno!=ENOENT)return;
+    }
     for(const auto& entry:entries)
         if(entry!="."&&entry!=".."&&entry!="about this folder.txt")return;
     current.mounts.insert(current.mounts.begin(),Mount{cars,generated});
