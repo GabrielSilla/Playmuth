@@ -47,6 +47,12 @@ int sceKernelReleaseDirectMemory(int64_t physical,size_t length);
 int sceKernelAvailableDirectMemorySize(int64_t searchStart,int64_t searchEnd,size_t alignment,int64_t* physical,size_t* size);
 int sceKernelReserveVirtualRange(void** address,size_t length,int flags,size_t alignment);
 int sceKernelMunmap(void* address,size_t length);
+struct VirtualQueryInfo {
+    uint64_t start,end,offset;
+    uint32_t protection,memoryType,flags;
+    char name[32];
+};
+int sceKernelVirtualQuery(const void* address,int flags,VirtualQueryInfo* info,size_t size);
 }
 #endif
 
@@ -618,7 +624,14 @@ static void* virtualAlloc2(void* process,void* address,uint64_t size,uint32_t ty
         // a small window and flexible memory, and the game's many small
         // reservations (with a 4 GiB-1 TiB range) ran out of it, after which
         // the engine fell back to 1 GiB blocks until direct memory ran out.
-        addressOnly=true;
+        // Plugins allocate small blocks within rel32 reach of the engine.
+        // The engine itself lives in flexible memory below AppAreaStart.
+        // mapReserved uses a non-fixed hint and rejects any relocated result.
+        const auto engine=azimuth::win32::process().imageBase;
+        const bool nearEngine=engine&&base&&base<AppAreaStart&&base==at&&
+            type==(MemReserve|MemCommit)&&!count&&total&&total<=Granularity&&
+            (base>engine?base-engine:engine-base)<=(1ull<<30);
+        addressOnly=!nearEngine;
         if(addressOnly)base=reserveAddresses(base,total,requirements.alignment,requirements.lowest,requirements.highest);
         else
 #endif
@@ -732,16 +745,42 @@ extern "C" int32_t win_UnmapViewOfFile2(void* process,const void* view,uint32_t 
 // kept, for the old protection the next call reports.
 static std::mutex imageProtectionLock;
 static std::map<uint64_t,uint32_t> imageProtections;
-static unsigned imageRights(uint64_t base,uint64_t from,uint64_t to) {
+// The engine profiles fit within 16 MiB. Track every 4 KiB page of a
+// temporarily non-executable host block, including its untouched neighbours.
+static std::atomic<uint32_t> patchState[(16u<<20)/Page]{};
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
+static uint32_t patchSequence=0; // serialized by imageProtectionLock
+static std::atomic<unsigned> fetchRetries{0};
+
+bool azimuth::win32::retryImageFetch(uint64_t address,uint32_t& lastRetry) noexcept {
+    // Signal context: no locks, allocation or logging. Odd means a writer
+    // owns the block. A delayed signal can arrive after RX was restored.
+    const auto index=(address-process().imageBase)/Page;
+    if(index>=std::size(patchState))return false;
+    for(unsigned n=0;n<1000000;++n) {
+        const auto state=patchState[index].load(std::memory_order_acquire);
+        if(!state||state==lastRetry)return false;
+        if(!(state&1u)) {
+            lastRetry=state;
+            fetchRetries.fetch_add(1,std::memory_order_relaxed);
+            return true;
+        }
+        __builtin_ia32_pause();
+    }
+    return false;
+}
+static unsigned imageRights(uint64_t base,uint64_t from,uint64_t to,uint64_t* boundary=nullptr) {
     auto header=reinterpret_cast<const uint8_t*>(base);
     uint32_t pe,headerSize;uint16_t count,optional;
     std::memcpy(&pe,header+0x3c,4);std::memcpy(&count,header+pe+6,2);std::memcpy(&optional,header+pe+20,2);std::memcpy(&headerSize,header+pe+24+60,4);
     unsigned rights=from-base<up(headerSize,Page)?PROT_READ:0;
+    if(boundary&&rights)*boundary=std::min(*boundary,base+up(headerSize,Page));
     for(unsigned n=0;n<count;++n) {
         auto section=header+pe+24+optional+40*n;
         uint32_t virtualSize,rva,fileSize,characteristics;
         std::memcpy(&virtualSize,section+8,4);std::memcpy(&rva,section+12,4);std::memcpy(&fileSize,section+16,4);std::memcpy(&characteristics,section+36,4);
         uint64_t start=base+rva,end=base+up(rva+uint64_t(std::max(virtualSize,fileSize)),Page);
+        if(boundary&&end>from)*boundary=std::min(*boundary,start>from?start:end);
         if(end<=from||start>=to)continue;
         if(characteristics&0x40000000)rights|=PROT_READ;
         if(characteristics&0x80000000)rights|=PROT_READ|PROT_WRITE;
@@ -763,10 +802,9 @@ static int32_t imageProtect(uint64_t base,uint64_t from,uint64_t to,uint32_t pro
     for(auto at=down(from-base,block)+base;at<to;at+=block) {
         unsigned mapped=imageRights(base,at,at+block);
         unsigned rights=mapped|unsigned(hostProtection(protect));
-        // Extra Options writes to Azimuth before the game starts and restores
-        // the old protection before returning. Suspend execute permission for
-        // the whole host block until all its guest pages have been restored.
-        if(extraOptions&&mapped==(PROT_READ|PROT_EXEC)) {
+        // The mod platform also writes after rendering threads have started.
+        const bool engineCode=extraOptions&&mapped==(PROT_READ|PROT_EXEC);
+        if(engineCode) {
             for(auto page=at;page<at+block;page+=Page) {
                 auto previous=imageProtections.find(page);
                 bool writing=page>=from&&page<to?protect==PageExecuteReadWrite:
@@ -776,7 +814,21 @@ static int32_t imageProtect(uint64_t base,uint64_t from,uint64_t to,uint32_t pro
         }
         if((rights&(PROT_WRITE|PROT_EXEC))==(PROT_WRITE|PROT_EXEC)&&(mapped&(PROT_WRITE|PROT_EXEC))!=(PROT_WRITE|PROT_EXEC))
             unsupported("VirtualProtect deixaria a imagem gravavel e executavel em "+hex(at));
-        if(mprotect(reinterpret_cast<void*>(at),block,int(rights))){setLastError(errorFromErrno(errno));return 0;}
+        const auto index=(at-base)/Page;
+        const bool track=engineCode&&index+block/Page<=std::size(patchState);
+        auto publish=[&](uint32_t state) {
+            for(auto i=index;i<index+block/Page;++i)
+                patchState[i].store(state,std::memory_order_release);
+        };
+        if(track&&!(rights&PROT_EXEC))publish(1);
+        if(mprotect(reinterpret_cast<void*>(at),block,int(rights))){
+            if(track)publish(0);
+            setLastError(errorFromErrno(errno));return 0;
+        }
+        if(track&&(rights&PROT_EXEC)&&patchState[index].load()==1) {
+            patchSequence+=2;
+            publish(patchSequence);
+        }
     }
     for(auto page=from;page<to;page+=Page)imageProtections[page]=protect;
     return 1;
@@ -801,9 +853,31 @@ static int32_t virtualProtect(void* address,uint64_t size,uint32_t protect,uint3
     if(!commit(region,found->first,from,to,protect)){setLastError(errorFromErrno(errno));return 0;}
     *oldProtect=old;return 1;
 }
+// Console direct memory stays resident while committed. Report only the
+// guest mappings known to VirtualQuery, never arbitrary host heap addresses.
+extern "C" int32_t win_K32QueryWorkingSetEx(void* handle, void* buffer, uint32_t size) {
+    struct PageInfo {const void* address;uint64_t flags;};
+    if(handle!=win_GetCurrentProcess()){setLastError(ErrorInvalidHandle);return 0;}
+    if(!buffer||!size||size%sizeof(PageInfo)){setLastError(ErrorInvalidParameter);return 0;}
+    auto pages=static_cast<PageInfo*>(buffer);
+    for(size_t i=0;i<size/sizeof(PageInfo);++i) {
+        pages[i].flags=0;
+        auto at=uintptr_t(pages[i].address);
+        if(at>=HostHeapFrom&&at<HostHeapTo)continue;
+        BasicInformation info{};
+        if(!win_VirtualQuery(pages[i].address,&info,sizeof info))return 0;
+        if(info.state==MemCommit&&info.protect!=PageNoAccess)
+            pages[i].flags=1|(uint64_t(info.protect&0x7ff)<<4);
+    }
+    return 1;
+}
 extern "C" uint64_t win_VirtualQuery(const void* address,void* buffer,uint64_t bufferSize) {
     if(!buffer||bufferSize<sizeof(BasicInformation)){setLastError(ErrorInvalidParameter);return 0;}
     auto at=reinterpret_cast<uint64_t>(address);
+    // Exclusive upper bound from GetNativeSystemInfo. A scan must finish
+    // promptly so it can restart when Azimuth maps the game later.
+    constexpr uint64_t limit=0x7fffffff0000;
+    if(at>=limit){setLastError(ErrorInvalidParameter);return 0;}
     std::unique_lock<std::mutex> guard(lock);
     auto found=holding(at,1);
     if(found==regions.end()) {
@@ -812,22 +886,50 @@ extern "C" uint64_t win_VirtualQuery(const void* address,void* buffer,uint64_t b
         constexpr uint32_t MemImage=0x1000000;
         auto info=static_cast<BasicInformation*>(buffer);
         auto page=down(at,Page);
-        uint64_t moduleBase=0;
-        if(at>=process().imageBase&&at-process().imageBase<process().imageSize)moduleBase=process().imageBase;
-        else moduleBase=azimuth::moduleContaining(at);
-        if(moduleBase) {
-            // The engine or a DLL the host mapped: committed image pages.
-            *info={page,moduleBase,PageExecuteReadWrite,0,0,Page,MemCommit,PageExecuteReadWrite,MemImage,0};
-            return sizeof(BasicInformation);
-        }
-        if(at>=HostHeapFrom&&at<HostHeapTo) {
-            // The host's heap (HeapAlloc and the DLLs' malloc): committed private memory.
-            *info={page,page,PageReadWrite,0,0,Page,MemCommit,PageReadWrite,MemPrivate,0};
-            return sizeof(BasicInformation);
-        }
-        // Free: up to the next region VirtualAlloc made.
         auto next=regions.upper_bound(at);
-        uint64_t end=next==regions.end()?up(at+1,Granularity):next->first;
+        uint64_t end=next==regions.end()?limit:std::min(limit,next->first);
+        guard.unlock(); // DLL initialization can itself call VirtualAlloc.
+        const auto& engine=process();
+        uint64_t moduleBase=0;
+        if(at>=engine.imageBase&&at-engine.imageBase<engine.imageSize) {
+            moduleBase=engine.imageBase;
+            end=moduleBase+engine.imageSize;
+        } else {
+            if(engine.imageBase>at)end=std::min(end,engine.imageBase);
+            moduleBase=azimuth::queryModuleRange(at,end);
+        }
+        if(moduleBase) {
+            // Stop at a section boundary or a VirtualProtect override.
+            std::lock_guard<std::mutex> imageGuard(imageProtectionLock);
+            auto changed=imageProtections.lower_bound(page);
+            uint32_t protection;
+            if(changed!=imageProtections.end()&&changed->first==page) {
+                protection=changed->second;
+                end=page+Page;
+            } else {
+                if(changed!=imageProtections.end())end=std::min(end,changed->first);
+                protection=windowsProtection(imageRights(moduleBase,page,page+Page,&end));
+            }
+            *info={page,moduleBase,PageExecuteReadWrite,0,0,end-page,MemCommit,protection,MemImage,0};
+            return sizeof(BasicInformation);
+        }
+#if !defined(__linux__)
+        // Arena addresses are hints. Reporting every page in the 64 GiB
+        // window as readable makes PE scanners dereference unmapped holes.
+        if(at<HostHeapFrom)end=std::min(end,HostHeapFrom);
+        else if(at<HostHeapTo) {
+            VirtualQueryInfo mapping{};
+            if(sceKernelVirtualQuery(address,1,&mapping,sizeof mapping)==0&&mapping.end>at) {
+                if(mapping.start>at)end=std::min(end,mapping.start);
+                else {
+                    end=std::min({end,mapping.end,HostHeapTo});
+                    auto rights=windowsProtection(mapping.protection);
+                    *info={page,mapping.start,rights,0,0,end-page,MemCommit,rights,MemPrivate,0};
+                    return sizeof(BasicInformation);
+                }
+            }
+        }
+#endif
         *info={page,0,0,0,0,end-page,MemFree,PageNoAccess,0,0};
         static std::atomic<unsigned> said{0};
         if(said++<10)log("VirtualQuery de "+hex(at)+": memoria livre ("+std::to_string((end-page)>>10)+" KiB ate a proxima regiao)");
@@ -907,6 +1009,8 @@ uint32_t resetWriteWatch(void* base,uint64_t size){
 }
 
 std::string azimuth::win32::memoryProtectionReport(){
+    auto retries=fetchRetries.exchange(0);
+    if(retries)log("Execucao retomada apos escrita no motor: "+std::to_string(retries));
     return "Protecao sem WriteWatch: "+std::to_string(protectionBlocks.exchange(0))+" blocos, "+std::to_string(protectionCalls.exchange(0))+" chamadas mprotect (~10 s)";
 }
 

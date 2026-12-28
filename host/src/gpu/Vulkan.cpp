@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <thread>
 #include <mutex>
 #include <set>
@@ -295,6 +296,34 @@ extern "C" void hostVulkanMemoryFreed(uint64_t memory) {
     memoryTotals.liveBytes-=found->second.size;--memoryTotals.liveCount;memoryTotals.freedSince+=found->second.size;
     if(found->second.type<32)memoryTotals.typeBytes[found->second.type]-=found->second.size;
     liveMemory.erase(found);
+}
+static uint64_t recoveryTimeUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+extern "C" void hostVulkanReleaseCache(uint64_t requested,VulkanRecovery* recovery) {
+    recovery->startUs=recoveryTimeUs();
+    recovery->largestBefore=azimuth::directMemoryFree();
+    recovery->released=azimuth::releaseCachedPages(requested);
+}
+extern "C" void hostVulkanReportRecovery(const VulkanRecovery* recovery,uint64_t requested,uint32_t type,int32_t result) {
+    const uint64_t elapsed=recoveryTimeUs()-recovery->startUs;
+    uint64_t count;
+    {
+        std::lock_guard<std::mutex> guard(memoryLock);
+        count=++memoryTotals.outOfMemory;
+        if(recovery->released)++memoryTotals.retries;
+        if(result==VK_SUCCESS)++memoryTotals.recovered;
+        memoryTotals.releasedBytes+=recovery->released;
+        memoryTotals.maxRecoveryUs=std::max(memoryTotals.maxRecoveryUs,elapsed);
+    }
+    if(count>32)return;
+    char text[320];
+    std::snprintf(text,sizeof text,"Vulkan: OOM, pedido %llu KiB, tipo %u, maior trecho livre antes %llu KiB, "
+                  "reserva devolvida %llu KiB, %s, resultado %d, tempo %llu us",
+                  static_cast<unsigned long long>(requested>>10),type,static_cast<unsigned long long>(recovery->largestBefore>>10),
+                  static_cast<unsigned long long>(recovery->released>>10),recovery->released?"nova tentativa":"sem nova tentativa",
+                  result,static_cast<unsigned long long>(elapsed));
+    log(text);
 }
 extern "C" void hostVulkanMemoryFailed(uint64_t size,uint32_t type,int32_t result) {
     uint64_t live;

@@ -67,7 +67,7 @@ void setFiberStackTop(uintptr_t top);
 // The calling engine thread's last host calls (oldest first), for what led to a stop.
 std::string recentHostCalls(unsigned count=32);
 // The same for every engine thread that has called the host: "thread N: calls" lines.
-std::string recentHostCallsAllThreads(unsigned count=24);
+std::string recentHostCallsAllThreads(unsigned count=24,bool changedOnly=false);
 // The engine threads that called the host most since the last call (title
 // 1.16, the game ran in slow motion): "thread N: calls/s (last call)", busiest first.
 std::string busiestThreads(double seconds,unsigned count=8);

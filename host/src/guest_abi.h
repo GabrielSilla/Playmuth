@@ -8,6 +8,7 @@ extern "C" {
 #endif
 // Target of every diagnostic import stub: `mov ecx,slot; mov rax,handler; jmp rax`.
 const void* guestMissingImportHandler(void);
+void* guestScratchAllocator(void);
 // Calls into the engine with the Windows x64 convention.
 void guestCallEntry(const void* entry);
 void guestCallTlsCallback(const void* callback,uint64_t imageBase,uint32_t reason);

@@ -3,6 +3,7 @@
 // placeholder, split it, put private memory and a shared section in parts,
 // map the section twice, unmap keeping the placeholder, coalesce, release.
 #include "../src/win32/Win32.h"
+#include "../src/Teb.h"
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -68,6 +69,33 @@ int main() {
     CHECK(win_VirtualProtect(protectedRange,65536,2,&old)&&old==4);
     CHECK(win_VirtualProtect(protectedRange+16384,16384,4,&old)&&old==2);
     protectedRange[16384]=77;CHECK(protectedRange[16384]==77);
+    // A plugin walks from the minimum address to the end, then repeats
+    // after the game loads. Free gaps must neither hide nor stall a walk.
+    uint64_t system[6]{};
+    win_GetSystemInfo(system);
+    auto cursor=system[1];
+    unsigned runs=0;
+    for(unsigned step=0;cursor<=system[2];++step) {
+        CHECK(step<128);
+        CHECK(win_VirtualQuery(reinterpret_cast<void*>(cursor),info,sizeof info)==sizeof info);
+        CHECK(info[0]==cursor&&info[3]>0&&cursor+info[3]>cursor);
+        if(info[1]==reinterpret_cast<uint64_t>(protectedRange)) {
+            CHECK(uint32_t(info[4])==0x1000);
+            CHECK((info[4]>>32)==(runs==1?4:2));
+            CHECK(info[3]==(runs==2?32768:16384));
+            ++runs;
+        }
+        cursor+=info[3];
+    }
+    CHECK(runs==3&&cursor==system[2]+1);
+    {
+        // VirtualQuery sets the guest thread's last error past the limit.
+        azimuth::ProcessBlock process(0);
+        azimuth::ThreadBlock thread(process,nullptr,nullptr,256);
+        CHECK(!thread.enter());
+        CHECK(!win_VirtualQuery(reinterpret_cast<void*>(cursor),info,sizeof info));
+        CHECK(win_GetLastError()==87);
+    }
     for(auto offset:{0,32768,49152}){
         auto child=fork();CHECK(child>=0);
         if(!child){rlimit limit{0,0};setrlimit(RLIMIT_CORE,&limit);static_cast<volatile uint8_t*>(protectedRange)[offset]=1;_exit(0);}
@@ -76,6 +104,16 @@ int main() {
     }
     CHECK(win_VirtualProtect(protectedRange,65536,4,&old));protectedRange[0]=2;protectedRange[65535]=3;
     CHECK(win_VirtualFree(protectedRange,0,0x8000));
+    // FH2 Mod Platform needs two adjacent pages near the engine. The second
+    // stays writable after the first becomes executable on 16 KiB hosts.
+    auto hint=reinterpret_cast<uint8_t*>(0x1408b0000ull);
+    auto pair=static_cast<uint8_t*>(win_VirtualAlloc(hint,8192,0x3000,4));
+    CHECK(pair==hint);
+    CHECK(win_VirtualProtect(pair,4096,0x20,&old)&&old==4);
+    CHECK(win_VirtualQuery(pair,info,sizeof info)==48&&info[3]==4096&&(info[4]>>32)==0x20);
+    pair[4096]=123;
+    CHECK(win_VirtualQuery(pair+4096,info,sizeof info)==48&&info[1]==uint64_t(pair)&&(info[4]>>32)==4);
+    CHECK(win_VirtualFree(pair,0,0x8000));
     std::printf("%s\n",azimuth::win32::memoryProtectionReport().c_str());
     std::printf("OK: placeholders, secoes, alinhamento e protecoes mistas\n");
     return 0;

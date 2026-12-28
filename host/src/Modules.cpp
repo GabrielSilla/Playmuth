@@ -179,8 +179,8 @@ Bytes readFile(const std::string& path) {
     if(got!=bytes.size()){log("Leitura de "+path+" incompleta: "+std::to_string(got)+" de "+std::to_string(bytes.size())+" bytes");return {};}
     return bytes;
 }
-std::string sha256Hex(const Bytes& bytes) {
-    auto digest=sha256(bytes.data(),bytes.size());
+std::string sha256Hex(const uint8_t* data,size_t size) {
+    auto digest=sha256(data,size);
     std::string text;char pair[3];
     for(auto b:digest){std::snprintf(pair,sizeof pair,"%02x",b);text+=pair;}
     return text;
@@ -239,11 +239,23 @@ void* buildImportStubs(uint32_t firstSlot,size_t count) {
     return stubs;
 }
 
+// Platform plugins are pinned by normalized basename and file digest.
+// The car archive plugin also uses its basename for generated assets.
+static std::string pluginNameHash(const std::string& name) {
+    return sha256Hex(reinterpret_cast<const uint8_t*>(name.data()),name.size());
+}
+static constexpr char CarPluginHash[]="f9f36e1745ec4a3db16e21a1c32721f613ded48d0f460f5200a219e8f2c6032a";
+bool isGeneratedCarFolder(std::string folder) {
+    for(auto& c:folder)if(c>='A'&&c<='Z')c=char(c-'A'+'a');
+    return pluginNameHash(folder)==CarPluginHash;
+}
+
 // The loader lock covers the module list and mapping, never the module's own
 // code: a DLL's TLS callbacks and DllMain run without it, because a diagnostic
 // stop inside them unwinds the thread with longjmp and would leave it held.
 static uint64_t initializeModule(Module& m);
-static uint64_t mapModule(const std::string& name,const std::string& adapterPath,const char* expectedHash=nullptr) {
+static uint64_t mapModule(const std::string& name,const std::string& adapterPath,const char* expectedHash=nullptr,
+                          bool relocateScratch=false) {
     Module* loaded=nullptr;
     {
         std::lock_guard<std::recursive_mutex> guard(loaderLock);
@@ -266,14 +278,16 @@ static uint64_t mapModule(const std::string& name,const std::string& adapterPath
             if(stat(path.c_str(),&info)==0)log("Lendo "+path+" ("+std::to_string(uint64_t(info.st_size))+" bytes)");
             auto bytes=readFile(path);
             if(bytes.empty())throw std::runtime_error("arquivo vazio ou ilegivel");
-            auto digest=sha256Hex(bytes);
+            auto digest=sha256Hex(bytes.data(),bytes.size());
             log("Carregando "+name+".dll: "+path+" ("+std::to_string(bytes.size())+" bytes, SHA-256 "+digest+")");
             if(!adapterPath.empty()&&(!expectedHash||digest!=expectedHash))
                 throw std::runtime_error("Extra Options: versao de DLL desconhecida");
             m.parsed=std::make_unique<PeImage>(std::move(bytes));
             // Optional plugins use host APIs only. Reject incomplete bindings
             // before allocating permanent import stubs or consuming TLS slots.
-            if(expectedHash&&name!="winmm") {
+            // Like WinMM, the pinned platform uses diagnostic import stops for
+            // optional Windows features. Require full binding for its plugins.
+            if(expectedHash&&name!="winmm"&&name!="d3dcompiler_47") {
                 std::string missing;
                 for(const auto& item:m.parsed->imports) {
                     if(!item.byOrdinal&&hostExport(hostLibrary(item.library),item.symbol.c_str()))continue;
@@ -297,6 +311,10 @@ static uint64_t mapModule(const std::string& name,const std::string& adapterPath
             m.image=std::make_unique<Image>(*m.parsed,[&](const Import& item,unsigned slot)->void* {
                 auto library=hostLibrary(item.library);
                 if(!item.byOrdinal) {
+                    if(relocateScratch&&library=="kernel32"&&item.symbol=="VirtualAlloc") {
+                        ++bound;
+                        return guestScratchAllocator();
+                    }
                     if(auto address=hostExport(library,item.symbol.c_str())){++bound;return const_cast<void*>(address);}
                     if(auto other=byName(baseName(item.library)))
                         if(auto address=exportOf(*other,item.symbol.c_str(),0)){++bound;return address;}
@@ -366,6 +384,7 @@ uint64_t mapExtraOptions(const std::string& engineDirectory) {
     return mapModule("winmm",path,"97c3eec397b355431c61f7e9cdbe603d13db4290bb69c86c55e3806519811508");
 }
 bool attachExtraOptions(uint64_t base) {
+    win32::mountFh2ModFolder();
     Module* module;
     {
         std::lock_guard<std::recursive_mutex> guard(loaderLock);
@@ -377,6 +396,14 @@ uint64_t loadModule(const std::string& wanted) {
     auto name=baseName(wanted);
     // The adapter itself requests the system WinMM to forward timer calls.
     if(name=="winmm"&&wanted.find_first_of("\\/")!=std::string::npos)return 0;
+    // The bridge loads a specific proxy by absolute path. Keep bare and
+    // System32 compiler requests on the host's shader implementation.
+    if(name=="d3dcompiler_47") {
+        if(wanted!="E:\\PC\\FH2\\d3dcompiler_47.dll"||!findModule("fh2modplatform"))return 0;
+        auto path=win32::hostPath(win32::utf16(wanted));
+        if(path.empty())return 0;
+        return mapModule(name,path,"97ea1c630f7898f1c8489ffe2447db0dfb0a3eaa071f327f47bcc586e87f0bfe");
+    }
     // NoPause hooks desktop focus and controller APIs and crashes FH3 on PS5.
     if(name=="nopause") {
         log("Extra Options: NoPause desativado (incompativel com PS5)");
@@ -388,19 +415,32 @@ uint64_t loadModule(const std::string& wanted) {
         return 0;
     }
     // Extra Options 0.6.1 requests its plugins by absolute guest path.
-    // Restrict loading to the bundled binaries in the runtime's mods folder.
-    struct Plugin {const char* name;const char16_t* root;size_t size;const char* digest;};
+    // Restrict loading to verified external binaries in the runtime's mods folder.
+    struct Plugin {const char* name;const char16_t* root;size_t size;const char* digest;bool platform=false;};
     static constexpr Plugin plugins[]={
+        {"e4e40836dce679e68d1ae803aadd848710b438907b00e194f8f94c5f4f410df4",u"E:\\PC\\FH2\\fh2-mods\\",2456064,
+         "9327ca02e66d318c84bdef0e32860fdc54dcfe10c96ff02293b76d55a0756c9c",true},
+        {CarPluginHash,u"E:\\PC\\FH2\\fh2-mods\\",412672,
+         "57aceb0b1562565a2358e1e777c86b16480c262a7b7290aa06f520562d066893",true},
+        {"fh2modplatform",u"E:\\PC\\FH2\\mods\\FH2 Mod Platform\\plugins\\",155136,
+         "f3ac3ce1fbc0b44f21b7ec8c629cecb5e04539f0379122b10356cc42fcddfd26"},
         {"eo_garageenginerev",u"E:\\PC\\FH2\\mods\\Forza Horizon 2\\",13824,
          "ba6b6df6446c1c0d9f6045759b57e215ba00fe26b9d40e075907dffd56e98031"},
         {"eo_weathercontrol",u"E:\\PC\\FH2\\mods\\Forza Horizon 2\\",40448,
          "5399ac6225c5a038af6bef96fa9f3224505c68f6acf91fbef4edba19d349b4c9"}
     };
+    const bool platformPath=wanted.rfind(R"(E:\PC\FH2\fh2-mods\)",0)==0;
+    const auto key=platformPath?pluginNameHash(name):name;
     for(const auto& plugin:plugins) {
-        if(name!=plugin.name)continue;
+        if(platformPath!=plugin.platform||key!=plugin.name)continue;
         if(!findModule("winmm"))return 0;
+        if(plugin.platform&&!findModule("d3dcompiler_47"))return 0;
         auto full=win32::utf16(wanted);
-        if(full.find(plugin.root)!=0||full.find(u"..")!=full.npos||full.find(u'/')!=full.npos)return 0;
+        // Extra Options 0.6.1 moves legacy mod folders under the game name.
+        const bool migratedBridge=name=="fh2modplatform"&&
+            full==u"E:\\PC\\FH2\\mods\\Forza Horizon 2\\FH2 Mod Platform\\plugins\\FH2ModPlatform.dll";
+        if(!migratedBridge&&full.find(plugin.root)!=0)return 0;
+        if(full.find(u"..")!=full.npos||full.find(u'/')!=full.npos)return 0;
         auto path=win32::hostPath(full);
         struct stat info;
         if(path.empty()||stat(path.c_str(),&info)||!S_ISREG(info.st_mode)) {
@@ -411,9 +451,93 @@ uint64_t loadModule(const std::string& wanted) {
             log("Extra Options: tamanho inesperado de "+wanted+": "+std::to_string(info.st_size));
             return 0;
         }
-        return mapModule(name,path,plugin.digest);
+        return mapModule(name,path,plugin.digest,key==CarPluginHash);
     }
     return mapModule(name,{});
+}
+// Numeric PE resources used by the platform to read a plugin's version.
+// Directory offsets are relative to the root, data RVAs to the image.
+namespace {
+struct ResourceData {uint32_t rva,size,codePage,reserved;};
+const ResourceData* findResource(const PeImage& image,uint32_t type,uint32_t name) {
+    auto directory=image.directories[2];
+    if(!directory.size)return nullptr;
+    const auto& bytes=image.bytes();
+    for(const auto& section:image.sections) {
+        if(directory.rva<section.rva)continue;
+        uint64_t delta=directory.rva-section.rva;
+        if(delta+directory.size>section.fileSize)continue;
+        const auto root=bytes.data()+section.fileOffset+delta;
+        uint32_t offset=0;
+        for(unsigned level=0;level<3;++level) {
+            if(offset>directory.size||directory.size-offset<16)return nullptr;
+            uint16_t counts[2];
+            std::memcpy(counts,root+offset+12,sizeof counts);
+            offset+=16;
+            unsigned entries=unsigned(counts[0])+counts[1];
+            if(entries>(directory.size-offset)/8)return nullptr;
+            bool found=false;
+            for(unsigned i=counts[0];i<entries;++i) {
+                uint32_t entry[2];
+                std::memcpy(entry,root+offset+i*8,sizeof entry);
+                if(level<2&&entry[0]!=(level==0?type:name))continue;
+                if(bool(entry[1]&0x80000000u)!=(level<2))return nullptr;
+                offset=entry[1]&0x7fffffffu;
+                found=true;
+                break;
+            }
+            if(!found)return nullptr;
+        }
+        if(offset>directory.size||directory.size-offset<sizeof(ResourceData))return nullptr;
+        return reinterpret_cast<const ResourceData*>(root+offset);
+    }
+    return nullptr;
+}
+// Keep the PE file buffer private. A resource handle refers to a validated
+// directory entry in a module that stays loaded for the process lifetime.
+std::unordered_map<void*,std::pair<uint64_t,ResourceData>> resources;
+}
+extern "C" void* win_FindResourceW(void* module,const uint16_t* name,const uint16_t* type) {
+    std::lock_guard<std::recursive_mutex> guard(loaderLock);
+    auto base=reinterpret_cast<uint64_t>(module);
+    auto m=containing(base);
+    if(!m||m->image->base()!=base){win32::setLastError(1812);return nullptr;}
+    auto id=reinterpret_cast<uintptr_t>(name),kind=reinterpret_cast<uintptr_t>(type);
+    if(id>65535||kind>65535){win32::setLastError(1814);return nullptr;}
+    auto entry=findResource(*m->parsed,uint32_t(kind),uint32_t(id));
+    if(!entry){win32::setLastError(1814);return nullptr;}
+    ResourceData data;
+    std::memcpy(&data,entry,sizeof data);
+    if(uint64_t(data.rva)+data.size>m->parsed->imageSize){win32::setLastError(1812);return nullptr;}
+    auto handle=reinterpret_cast<void*>(base+data.rva);
+    resources[handle]={base,data};
+    return handle;
+}
+extern "C" uint32_t win_SizeofResource(void* module,void* resource) {
+    std::lock_guard<std::recursive_mutex> guard(loaderLock);
+    auto entry=resources.find(resource);
+    if(entry==resources.end()||entry->second.first!=reinterpret_cast<uint64_t>(module)) {
+        win32::setLastError(6);
+        return 0;
+    }
+    return entry->second.second.size;
+}
+extern "C" void* win_LoadResource(void* module,void* resource) {
+    return win_SizeofResource(module,resource)?resource:nullptr;
+}
+extern "C" void* win_LockResource(void* data){return data;}
+uint64_t queryModuleRange(uint64_t address,uint64_t& end) {
+    std::lock_guard<std::recursive_mutex> guard(loaderLock);
+    for(const auto& module:modules) {
+        if(!module->image)continue;
+        auto& image=*module->image;
+        if(image.contains(address)) {
+            end=image.base()+image.size();
+            return image.base();
+        }
+        if(image.base()>address&&image.base()<end)end=image.base();
+    }
+    return 0;
 }
 uint64_t moduleContaining(uint64_t address) {
     std::lock_guard<std::recursive_mutex> guard(loaderLock);

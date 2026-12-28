@@ -346,6 +346,9 @@ std::string memoryReport() {
     line+=" | GPU "+mib(device.liveBytes)+" MiB em "+std::to_string(device.liveCount)+" alocacoes (pico "+mib(device.peakBytes)+
           ", maior "+mib(device.largestLive)+", +"+mib(device.allocatedSince)+"/-"+mib(device.freedSince)+" MiB desde o ultimo relatorio"+
           (types.empty()?"":"; "+types)+(device.failures?", falhas "+std::to_string(device.failures)+", ultima de "+std::to_string(device.lastFailedSize>>10)+" KiB":"")+")";
+    line+=" | "+win32::readCacheReport()+" | OOM Vulkan "+std::to_string(device.outOfMemory)+
+          ", novas tentativas "+std::to_string(device.retries)+", recuperadas "+std::to_string(device.recovered)+
+          ", devolvidos "+std::to_string(device.releasedBytes>>10)+" KiB, tempo maximo "+std::to_string(device.maxRecoveryUs)+" us";
     if(used&&complete)line+=" | nao explicado "+(used>=known?mib(used-known):"-"+mib(known-used))+" MiB";
     if(heap.corruptions)line+=" | avisos do alocador "+std::to_string(heap.corruptions);
     return line;
@@ -505,12 +508,14 @@ int main(int argc,char** argv) {
                         note(win32::watchStageReport());
                         note(win32::bulkWriteReport());
                         note(win32::repeatedAudioReport());
+                        note(win32::audioTimingReport());
                         note(win32::handleContentionReport());
                         note(win32::directReleaseReport());
                         note(memoryReport());
                         for(auto& event:win32::memorySlowEvents())note(event);
                     }
-                    note("Estado do motor ("+std::to_string(dump)+"): ultimas chamadas por thread:"+recentHostCallsAllThreads(24));
+                    auto changes=recentHostCallsAllThreads(24,true);
+                    if(!changes.empty())note("Estado do motor ("+std::to_string(dump)+"): chamadas por thread com atividade:"+changes);
                 }
             }).detach();
             for(;;) {

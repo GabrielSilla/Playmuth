@@ -57,6 +57,15 @@ uint64_t guestCall8(const void* function,uint64_t a,uint64_t b,uint64_t c,uint64
 #include "win32/exports.inc"
 #undef EXPORT
 
+// The car archive plugin uses the returned pointer for its scratch buffers. Its rotating
+// 32 TiB hints are outside the console map. Keep other imports exact.
+static __attribute__((ms_abi)) void* scratchAlloc(void* address,uint64_t size,uint32_t type,uint32_t protect) {
+    if(((uintptr_t)address>>40)==0x20 && type==0x3000 && protect==4)
+        address=0;
+    return ms_VirtualAlloc(address,size,type,protect);
+}
+void* guestScratchAllocator(void){return (void*)&scratchAlloc;}
+
 // RtlCaptureContext(CONTEXT*): the caller's registers as they are at the
 // call, with the rsp and rip it will have after the return (x64 CONTEXT
 // offsets; FltSave is 16-byte aligned, as CONTEXT is declared). A leaf that

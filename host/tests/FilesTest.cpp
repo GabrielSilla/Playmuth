@@ -33,6 +33,44 @@ int main() {
     rlimit limit{200,200};setrlimit(RLIMIT_NOFILE,&limit);
     system("rm -rf /tmp/azimuth-files-test && mkdir -p /tmp/azimuth-files-test");
     azimuth::win32::Process process;process.mounts.push_back({u"T:","/tmp/azimuth-files-test"});azimuth::win32::configure(process);
+    {
+        win_CreateDirectoryW(w(u"T:\\Mount"),nullptr);
+        win_CreateDirectoryW(w(u"T:\\Mount\\mediaoverride"),nullptr);
+        auto page=u"T:\\Mount\\mediaoverride\\menu.xaml";
+        auto temp=u"T:\\Mount\\mediaoverride\\menu.xaml.platform-tmp";
+        auto publish=[&](const char* text) {
+            // The platform writes through CRT streams, then uses MoveFileExW.
+            auto file=std::fopen("/tmp/azimuth-files-test/Mount/mediaoverride/menu.xaml.platform-tmp","wb");
+            if(!file)return false;
+            bool ok=std::fputs(text,file)>=0;
+            return !std::fclose(file)&&ok&&win_MoveFileExW(w(temp),w(page),9);
+        };
+        auto matches=[&](const char* text) {
+            auto file=win_CreateFileW(w(page),0x80000000,1,nullptr,3,0,nullptr);
+            char data[32]={};
+            uint32_t done=0;
+            bool ok=win_ReadFile(file,data,sizeof data,&done,nullptr)&&done==std::strlen(text)&&!std::memcmp(data,text,done);
+            win_CloseHandle(file);
+            return ok;
+        };
+        check(publish("old")&&matches("old")&&publish("new UI")&&matches("new UI")&&matches("new UI"),
+              "menu de mod atualizado por troca de arquivo");
+        check(publish("")&&matches("")&&matches(""),"leitura repetida de arquivo vazio em Mount");
+        std::string content((128u<<10)+4096,'x');
+        content.replace(128u<<10,4,"tail");
+        auto readBack=[&]{
+            auto file=win_CreateFileW(w(page),0x80000000,1,nullptr,3,0,nullptr);
+            std::vector<char> buffer(content.size()+1);
+            uint32_t done=0;
+            bool ok=win_ReadFile(file,buffer.data(),buffer.size(),&done,nullptr)&&
+                    done==content.size()&&!std::memcmp(buffer.data(),content.data(),done);
+            win_CloseHandle(file);
+            return ok;
+        };
+        check(publish(content.c_str())&&readBack()&&readBack(),"bloco completo seguido de bloco parcial e fim de arquivo");
+        check(win_DeleteFileW(w(page))&&win_GetFileAttributesW(w(page))==0xffffffff,
+              "menu de mod removido");
+    }
     constexpr int Count=300;
     std::vector<void*> handles;
     bool created=true;

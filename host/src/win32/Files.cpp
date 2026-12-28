@@ -283,26 +283,38 @@ void forgetStat(const std::string& host) {
 // Reads of the game's own files go through a cache of 128 KiB blocks, up to
 // 256 MiB, least recently used out (title 1.21: the game's file thread spent
 // all its time in ReadFile, ~1 ms per small read from the USB drive, and the
-// loading waited on it). Large reads go straight to the file. The Mount
-// folder is never written, so the blocks never go stale.
+// loading waited on it). Large reads go straight to the file. Mods can
+// replace files in Mount while a previous version still has open handles.
 constexpr uint64_t CacheBlock=128u<<10;
 constexpr size_t CacheBlocks=2048,DirectRead=512u<<10;
-struct Block {uint8_t* data;uint32_t length;std::list<uint64_t>::iterator recent;};
+struct Block {uint8_t* data;uint32_t length,capacity;std::list<uint64_t>::iterator recent;};
 std::mutex cacheLock;
+uint64_t cachedBytes=0,cacheHits=0,cacheMisses=0;
+std::atomic<uint64_t> slowReads{0};
 std::unordered_map<uint64_t,Block> blocks;
 std::list<uint64_t> recentBlocks;   // most recent first
 std::unordered_map<std::string,uint32_t> cacheIds;
+uint32_t nextCacheId=0;
 uint32_t cacheIdOf(const std::string& host) {
     std::lock_guard<std::mutex> guard(cacheLock);
     auto& id=cacheIds[statKey(host)];
-    if(!id)id=uint32_t(cacheIds.size());
+    if(!id)id=++nextCacheId;
     return id;
+}
+// An old handle can finish a read after rename. Give future opens a fresh
+// ID so that the old read cannot repopulate the replacement's cache.
+void forgetPath(const std::string& host) {
+    if(!readOnlyContent(host))return;
+    forgetStat(host);
+    std::lock_guard<std::mutex> guard(cacheLock);
+    cacheIds.erase(statKey(host));
 }
 // Copies from a cached block; -1 when it is not cached.
 int64_t fromCache(uint64_t key,uint64_t inBlock,uint8_t* out,size_t count) {
     std::lock_guard<std::mutex> guard(cacheLock);
     auto found=blocks.find(key);
-    if(found==blocks.end())return -1;
+    if(found==blocks.end()){++cacheMisses;return -1;}
+    ++cacheHits;
     recentBlocks.splice(recentBlocks.begin(),recentBlocks,found->second.recent);
     if(inBlock>=found->second.length)return 0;
     size_t n=std::min<size_t>(count,found->second.length-inBlock);
@@ -310,20 +322,38 @@ int64_t fromCache(uint64_t key,uint64_t inBlock,uint8_t* out,size_t count) {
     return int64_t(n);
 }
 void toCache(uint64_t key,uint8_t* data,uint32_t length) {
+    // Keep the last partial block at its actual size. Use the completed read
+    // rather than cached file metadata, which a mod may have replaced.
+    uint32_t capacity=CacheBlock;
+    if(!length){
+        azimuth::heapFree(data);
+        data=nullptr;
+        capacity=0;
+    }else if(length<=CacheBlock/2){
+        auto compact=static_cast<uint8_t*>(azimuth::heapAlloc(length,64,false));
+        if(compact){
+            std::memcpy(compact,data,length);
+            azimuth::heapFree(data);
+            data=compact;
+            capacity=length;
+        }
+    }
     std::lock_guard<std::mutex> guard(cacheLock);
     if(blocks.count(key)){azimuth::heapFree(data);return;}
     while(blocks.size()>=CacheBlocks) {
         auto oldest=recentBlocks.back();recentBlocks.pop_back();
         auto found=blocks.find(oldest);
+        cachedBytes-=found->second.capacity;
         azimuth::heapFree(found->second.data);blocks.erase(found);
     }
     recentBlocks.push_front(key);
-    blocks[key]=Block{data,length,recentBlocks.begin()};
+    blocks[key]=Block{data,length,capacity,recentBlocks.begin()};
+    cachedBytes+=capacity;
 }
 void forgetCache() {
     std::lock_guard<std::mutex> guard(cacheLock);
     for(auto& entry:blocks)azimuth::heapFree(entry.second.data);
-    blocks.clear();recentBlocks.clear();
+    blocks.clear();recentBlocks.clear();cachedBytes=0;
 }
 // pread of a game file through the cache: the bytes read, or -1 (errno set).
 int64_t readCached(uint32_t id,int fd,uint8_t* out,size_t count,uint64_t start) {
@@ -356,8 +386,10 @@ int64_t readCached(uint32_t id,int fd,uint8_t* out,size_t count,uint64_t start) 
             if(got)std::memcpy(out+total,data+inBlock,size_t(got));
             toCache(key,data,uint32_t(length));
         }
-        if(!got)break;   // end of file
         total+=size_t(got);
+        // A partial final block already established EOF. Avoid counting
+        // a second lookup of its end as another cache hit.
+        if(inBlock+uint64_t(got)<CacheBlock)break;
     }
     return int64_t(total);
 }
@@ -565,6 +597,18 @@ extern "C" int32_t win_SetFileAttributesW(const uint16_t* name,uint32_t) {
 // One process: nothing else locks its files.
 extern "C" int32_t win_LockFileEx(void*,uint32_t,uint32_t,uint32_t,uint32_t,void*){return 1;}
 extern "C" int32_t win_UnlockFileEx(void*,uint32_t,uint32_t,uint32_t,void*){return 1;}
+extern "C" int32_t win_LockFile(void* file,uint32_t offset,uint32_t offsetHigh,uint32_t low,uint32_t high) {
+    uint64_t overlapped[4]={0,0,offset|(uint64_t(offsetHigh)<<32),0};
+    return win_LockFileEx(file,3,0,low,high,overlapped);
+}
+extern "C" int32_t win_UnlockFile(void* file,uint32_t offset,uint32_t offsetHigh,uint32_t low,uint32_t high) {
+    uint64_t overlapped[4]={0,0,offset|(uint64_t(offsetHigh)<<32),0};
+    return win_UnlockFileEx(file,0,low,high,overlapped);
+}
+extern "C" uint32_t win_GetFileAttributesA(const char* name) {
+    auto wide=utf16(name?name:"");
+    return win_GetFileAttributesW(reinterpret_cast<const uint16_t*>(wide.c_str()));
+}
 extern "C" uint32_t win_GetFileAttributesW(const uint16_t* name) {
     std::u16string guest;std::string host;
     if(!resolve(name,guest,host)){reportFailure("GetFileAttributesW",guest);return InvalidAttributes;}
@@ -705,6 +749,7 @@ extern "C" int32_t win_ReadFile(void* handle,void* buffer,uint32_t count,uint32_
         static std::atomic<int64_t> epoch{-1};
         int64_t window=fastMonotonicNs()/10000000000ll;auto previous=epoch.load();
         if(previous!=window&&epoch.compare_exchange_strong(previous,window))slow=0;
+        if(micros>=5000)slowReads.fetch_add(1,std::memory_order_relaxed);
         bool logUncached=!file->cacheId&&uncached++<40,logSlow=micros>=5000&&slow++<4;
         if(logUncached||logSlow) {
             char text[160];
@@ -898,6 +943,7 @@ extern "C" int32_t win_RemoveDirectoryW(const uint16_t* name) {
 extern "C" int32_t win_DeleteFileW(const uint16_t* name) {
     std::u16string guest;std::string host;if(!resolve(name,guest,host))return 0;
     if(unlink(host.c_str())){failWith(errno,host);return 0;}
+    forgetPath(host);
     return 1;
 }
 extern "C" int32_t win_MoveFileExW(const uint16_t* from,const uint16_t* to,uint32_t flags) {
@@ -906,12 +952,14 @@ extern "C" int32_t win_MoveFileExW(const uint16_t* from,const uint16_t* to,uint3
     if(!resolve(from,fromGuest,fromHost)||!resolve(to,toGuest,toHost))return 0;
     struct stat existing;
     if(!(flags&ReplaceExisting)&&stat(toHost.c_str(),&existing)==0){setLastError(ErrorAlreadyExists);return 0;}
-    if(rename(fromHost.c_str(),toHost.c_str())==0)return 1;
-    if(errno==EXDEV&&(flags&CopyAllowed)) {
+    if(rename(fromHost.c_str(),toHost.c_str())!=0) {
+        if(errno!=EXDEV||!(flags&CopyAllowed)){failWith(errno,fromHost);return 0;}
         if(int error=copyContents(fromHost,toHost,false)){setLastError(errorFromErrno(error));return 0;}
-        unlink(fromHost.c_str());return 1;
+        unlink(fromHost.c_str());
     }
-    failWith(errno,fromHost);return 0;
+    forgetPath(fromHost);
+    forgetPath(toHost);
+    return 1;
 }
 extern "C" int32_t win_CopyFileW(const uint16_t* from,const uint16_t* to,int32_t failIfExists) {
     std::u16string fromGuest,toGuest;std::string fromHost,toHost;
@@ -975,6 +1023,20 @@ extern "C" int32_t win_GetDiskFreeSpaceExW(const uint16_t* directory,uint64_t* a
     return 1;
 }
 extern "C" int32_t win_AreFileApisANSI(void){return 1;}
+extern "C" int32_t win_GetDiskFreeSpaceW(const uint16_t* root,uint32_t* sectors,uint32_t* bytes,uint32_t* available,uint32_t* total) {
+    uint64_t freeBytes,totalBytes;
+    if(!win_GetDiskFreeSpaceExW(root,&freeBytes,&totalBytes,nullptr))return 0;
+    constexpr uint32_t cluster=4096;
+    if(sectors)*sectors=cluster/512;
+    if(bytes)*bytes=512;
+    if(available)*available=std::min<uint64_t>(freeBytes/cluster,UINT32_MAX);
+    if(total)*total=std::min<uint64_t>(totalBytes/cluster,UINT32_MAX);
+    return 1;
+}
+extern "C" int32_t win_GetDiskFreeSpaceA(const char* root,uint32_t* sectors,uint32_t* bytes,uint32_t* available,uint32_t* total) {
+    auto wide=utf16(root?root:"");
+    return win_GetDiskFreeSpaceW(root?reinterpret_cast<const uint16_t*>(wide.c_str()):nullptr,sectors,bytes,available,total);
+}
 
 // ---- For the DLLs the host loads (vkd3d-proton): ANSI forms -------------
 extern "C" void* win_CreateFileA(const char* name,uint32_t access,uint32_t share,void* security,uint32_t disposition,uint32_t flags,void* templateFile) {
@@ -1092,4 +1154,19 @@ extern "C" int32_t win_SetFileTime(void* handle,const int64_t*,const int64_t*,co
 }
 
 // For the module loader (Modules.cpp): the EMFILE report.
-namespace azimuth::win32 {void reportOpenDescriptors(){reportDescriptors();}}
+namespace azimuth::win32 {
+void reportOpenDescriptors(){reportDescriptors();}
+std::string readCacheReport() {
+    std::unique_lock<std::mutex> guard(cacheLock,std::try_to_lock);
+    if(!guard.owns_lock())return "cache de leitura ocupado";
+    const auto count=blocks.size();
+    auto bytes=cachedBytes,hits=cacheHits,misses=cacheMisses;
+    cacheHits=cacheMisses=0;
+    auto slow=slowReads.exchange(0,std::memory_order_relaxed);
+    guard.unlock();
+    return "cache de leitura "+std::to_string(count)+"/"+std::to_string(CacheBlocks)+" blocos de "+
+           std::to_string(CacheBlock>>10)+" KiB, buffers "+std::to_string(bytes>>10)+" KiB, economia "+
+           std::to_string((count*CacheBlock-bytes)>>10)+" KiB, acertos "+std::to_string(hits)+
+           ", faltas "+std::to_string(misses)+", ReadFile >=5 ms "+std::to_string(slow)+" desde o ultimo relatorio";
+}
+}

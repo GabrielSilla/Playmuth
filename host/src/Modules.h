@@ -26,8 +26,11 @@ uint64_t loadModule(const std::string& name);
 // process attach must wait until the main guest thread has a TEB.
 uint64_t mapExtraOptions(const std::string& engineDirectory);
 bool attachExtraOptions(uint64_t base);
+bool isGeneratedCarFolder(std::string folder);
 // The loaded module containing `address` (a handle is its base): its base, or 0.
 uint64_t moduleContaining(uint64_t address);
+// Return the containing DLL and bound the query by its end or the next DLL.
+uint64_t queryModuleRange(uint64_t address,uint64_t& end);
 // A loaded module by name, or 0.
 uint64_t findModule(const std::string& name);
 // The bases of the initialized modules, in load order (K32EnumProcessModules).

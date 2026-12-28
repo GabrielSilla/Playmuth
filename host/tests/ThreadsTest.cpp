@@ -1,4 +1,5 @@
 #include "../src/Teb.h"
+#include "../src/GuestThreads.h"
 #include "../src/win32/Win32.h"
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,9 @@ void log(const std::string& text){std::printf("%s\n",text.c_str());}
 void stopGuest(const std::string&){std::exit(2);}
 }
 #define CHECK(x) do {if(!(x)){std::printf("FAIL line %d: %s\n",__LINE__,#x);return 1;}}while(0)
+static __attribute__((ms_abi)) void countWork(void*,void* context,void*) {
+    ++*static_cast<std::atomic<unsigned>*>(context);
+}
 int main(){
     alarm(40);
     azimuth::ProcessBlock process(0);
@@ -126,5 +130,21 @@ int main(){
     uint32_t bytes=0;uint64_t key=0;void* overlapped=nullptr;
     CHECK(win_GetQueuedCompletionStatus(port,&bytes,&key,&overlapped,1000));CHECK(bytes==42&&key==123&&overlapped==reinterpret_cast<void*>(456));CHECK(win_CloseHandle(port));
     CHECK(win_CloseHandle(automatic));CHECK(win_CloseHandle(manual));
+    azimuth::setupGuest({nullptr,&process,{}});
+    std::atomic<unsigned> completed{0};
+    // Short-lived render batches must reuse the workers across handles.
+    for(unsigned batch=0;batch<1000;++batch){
+        auto work=win_CreateThreadpoolWork(reinterpret_cast<void*>(countWork),&completed,nullptr);
+        CHECK(work);
+        for(unsigned i=0;i<16;++i)win_SubmitThreadpoolWork(work);
+        win_WaitForThreadpoolWorkCallbacks(work,0);
+        CHECK(completed==16*(batch+1));
+        win_CloseThreadpoolWork(work);
+    }
+    CHECK(azimuth::liveGuestThreads()<=8);
+    azimuth::runAsGuest(256,true,1<<20,[]()->uint32_t{
+        azimuth::stopRun({});
+    });
+    CHECK(azimuth::waitForGuestThreads(2000));
     std::puts("OK: events, 2000 handoffs, wait-all, sleeping wait-any/all across stripes, condition wake-one/all, contended section, 1000 semaphore permits, recursive mutex, timer, completion port and 200 address races");
 }

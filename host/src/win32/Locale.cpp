@@ -206,6 +206,20 @@ extern "C" int32_t win_EnumSystemLocalesEx(void* callback,uint32_t,uint64_t para
 // No date or time formats: the C runtime falls back to its own.
 extern "C" int32_t win_GetDateFormatEx(const uint16_t*,uint32_t,const void*,const uint16_t*,uint16_t*,int32_t,const uint16_t*){setLastError(ErrorNotSupported);return 0;}
 extern "C" int32_t win_GetTimeFormatEx(const uint16_t*,uint32_t,const void*,const uint16_t*,uint16_t*,int32_t){setLastError(ErrorNotSupported);return 0;}
+extern "C" uint32_t win_CharLowerBuffW(uint16_t* text,uint32_t count) {
+    if(!text)return 0;
+    for(uint32_t i=0;i<count;++i)text[i]=lower(text[i]);
+    return count;
+}
+extern "C" int32_t win_CompareStringW(uint32_t,uint32_t flags,const uint16_t* first,int32_t firstCount,const uint16_t* second,int32_t secondCount) {
+    return win_CompareStringEx(nullptr,flags,first,firstCount,second,secondCount,nullptr,nullptr,0);
+}
+extern "C" int32_t win_GetDateFormatW(uint32_t,uint32_t flags,const void* date,const uint16_t* format,uint16_t* buffer,int32_t count) {
+    return win_GetDateFormatEx(nullptr,flags,date,format,buffer,count,nullptr);
+}
+extern "C" int32_t win_GetTimeFormatW(uint32_t,uint32_t flags,const void* time,const uint16_t* format,uint16_t* buffer,int32_t count) {
+    return win_GetTimeFormatEx(nullptr,flags,time,format,buffer,count);
+}
 extern "C" uint32_t win_GetUserDefaultLCID(void){return 0x409;}
 namespace {const std::u16string userLocale(u"en-US",6);}   // with its terminator
 extern "C" int32_t win_GetUserDefaultLocaleName(uint16_t* name,int32_t nameCount){return output(userLocale,name,nameCount);}

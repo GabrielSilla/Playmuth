@@ -305,6 +305,45 @@ extern "C" void* win_localeconv(void) {
 }
 extern "C" uint32_t win____lc_codepage_func(void){return 0;}   // "C" locale
 extern "C" int32_t win____mb_cur_max_func(void){return 1;}
+// The guest CRT uses the stateless single-byte C locale. Windows wchar_t
+// is 16 bits, so these cannot delegate to the host wide-character ABI.
+extern "C" uint64_t win_mbrtowc(uint16_t* out,const char* src,uint64_t count,void*) {
+    if(!src)return 0;
+    if(!count)return uint64_t(-2);
+    if(out)*out=static_cast<uint8_t>(*src);
+    return *src?1:0;
+}
+extern "C" uint64_t win_mbrlen(const char* src,uint64_t count,void* state) {
+    return win_mbrtowc(nullptr,src,count,state);
+}
+extern "C" int32_t win__mbtowc_l(uint16_t* out,const char* src,uint64_t count,void*) {
+    if(!count)return 0;
+    return int32_t(win_mbrtowc(out,src,count,nullptr));
+}
+extern "C" uint64_t win_mbsrtowcs(uint16_t* out,const char** src,uint64_t count,void*) {
+    if(!src||!*src){lastErrno=EINVAL;return UINT64_MAX;}
+    if(!out)return std::strlen(*src);
+    for(uint64_t i=0;i<count;++i) {
+        out[i]=static_cast<uint8_t>((*src)[i]);
+        if(!out[i]){*src=nullptr;return i;}
+    }
+    *src+=count;
+    return count;
+}
+extern "C" uint64_t win_wcrtomb(char* out,uint16_t wc,void*) {
+    if(!out)return 1;
+    if(wc>255){lastErrno=42;return UINT64_MAX;} // Windows EILSEQ
+    *out=static_cast<char>(wc);
+    return 1;
+}
+extern "C" int32_t win_wcrtomb_s(int32_t* written,char* out,uint64_t size,uint16_t wc,void* state) {
+    if(written)*written=-1;
+    if(!out&&size)return lastErrno=EINVAL;
+    if(out&&!size)return lastErrno=ERANGE;
+    if(win_wcrtomb(out,wc,state)==UINT64_MAX)return lastErrno;
+    if(written)*written=1;
+    return 0;
+}
 extern "C" int32_t* win__errno(void){return &lastErrno;}
 
 // ---- Startup and errors -------------------------------------------------------
@@ -391,6 +430,32 @@ extern "C" int32_t win__fileno(void* file) {
     if(file==standardFiles[1])return 1;
     if(file==standardFiles[2])return 2;
     return fileno(hostFile(file));
+}
+extern "C" int32_t win_fputws(const uint16_t* text, void* file) {
+    if(!text)return -1;
+    auto bytes=utf8(text,length(text));
+    return win_fwrite(bytes.data(),1,bytes.size(),file)==bytes.size()?0:-1;
+}
+extern "C" uint16_t* win_fgetws(uint16_t* text, int32_t size, void* file) {
+    if(!text||size<=0)return nullptr;
+    int32_t used=0;
+    while(used<size-1) {
+        auto c=win_getwc(file);
+        if(c==0xffff) {
+            if(!used||std::ferror(hostFile(file)))return nullptr;
+            break;
+        }
+        text[used++]=c;
+        if(c=='\n')break;
+    }
+    text[used]=0;
+    return text;
+}
+extern "C" int64_t win__ftelli64(void* file) {
+    return logStream(file)?-1:std::ftell(hostFile(file));
+}
+extern "C" void win_setbuf(void* file, char* buffer) {
+    win_setvbuf(file,buffer,buffer?0:4,512);
 }
 extern "C" uint16_t win_fputwc(uint16_t c,void* file) {
     auto text=utf8(&c,1);
@@ -673,6 +738,7 @@ extern "C" double win_log(double x){return std::log(x);}
 extern "C" double win_log10(double x){return std::log10(x);}
 extern "C" double win_pow(double x,double y){return std::pow(x,y);}
 extern "C" double win_round(double x){return std::round(x);}
+extern "C" float win_roundf(float x){return std::round(x);}
 extern "C" double win_sin(double x){return std::sin(x);}
 extern "C" float win_sinf(float x){return std::sin(x);}
 extern "C" double win_sinh(double x){return std::sinh(x);}
@@ -1065,6 +1131,28 @@ extern "C" int32_t win__strnicmp(const char* a,const char* b,uint64_t count) {
     return 0;
 }
 extern "C" int32_t win__stricmp(const char* a,const char* b){return win__strnicmp(a,b,Truncate);}
+extern "C" int32_t win_lstrcmpiA(const char* a,const char* b){return win__stricmp(a,b);}
+extern "C" char* win__strdup(const char* text) {
+    if(!text)return nullptr;
+    auto size=std::strlen(text)+1;
+    auto copy=static_cast<char*>(win_malloc(size));
+    if(copy)std::memcpy(copy,text,size);
+    return copy;
+}
+extern "C" int64_t win_atoll(const char* text){return win__strtoi64(text,nullptr,10);}
+extern "C" void* win__localtime64(const int64_t* time) {
+    thread_local int32_t result[9];
+    return win__localtime64_s(result,time)?nullptr:result;
+}
+extern "C" uint64_t win__strftime_l(char* out,uint64_t size,const char* format,const void* time,void*) {
+    auto tm=fromWindowsTm(time);
+    return std::strftime(out,size,format,&tm);
+}
+extern "C" int32_t win_strerror_s(char* out,uint64_t size,int32_t error) {
+    if(!out||!size)return lastErrno=EINVAL;
+    std::snprintf(out,size,"%s",win_strerror(error));
+    return 0;
+}
 extern "C" int32_t win__wcsnicmp(const uint16_t* a,const uint16_t* b,uint64_t count) {
     for(uint64_t n=0;n<count;++n) {
         int32_t x=lowerWide(a[n]),y=lowerWide(b[n]);

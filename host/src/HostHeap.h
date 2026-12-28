@@ -44,6 +44,7 @@ HeapStats heapStats() noexcept;
 size_t directMemoryTotal() noexcept;
 // The largest free range of the console's direct memory (0 on Linux).
 size_t directMemoryFree() noexcept;
+size_t releaseCachedPages(size_t requested) noexcept;
 // Direct memory allocated by the whole process (title 1.40: the largest free
 // run alone cannot tell fragmentation from exhaustion), 0 when unknown.
 // `complete` false when the walk of the ranges stopped at its bound.

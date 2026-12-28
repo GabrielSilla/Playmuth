@@ -41,6 +41,51 @@ int main() {
     azimuth::ThreadBlock thread(processBlock,nullptr,nullptr,256);
     if(thread.enter()){std::fprintf(stderr,"gs nao configurado\n");return 1;}
 
+    {
+        auto sha256=reinterpret_cast<void*>(0x41);
+        uint8_t input[]={'a','b','c'},digest[32]={};
+        constexpr uint8_t expected[]={
+            0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
+            0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad};
+        check(!win_BCryptHash(sha256,nullptr,0,input,3,digest,32)&&!std::memcmp(digest,expected,32),
+              "BCryptHash com pseudo-handle SHA-256");
+        check(win_BCryptHash(sha256,nullptr,0,input,3,digest,31)<0&&
+              win_BCryptCloseAlgorithmProvider(sha256,0)<0,"BCrypt rejeita tamanho incorreto e fechamento de pseudo-handle");
+    }
+    {
+        uint16_t wide[3]={0,0,123};
+        const char* input="A\xff";
+        check(win_mbrtowc(wide,input,0,nullptr)==uint64_t(-2)&&!wide[0],"mbrtowc sem bytes");
+        check(win_mbrtowc(wide,input,1,nullptr)==1&&wide[0]=='A'&&win_mbrlen("",1,nullptr)==0,"mbrtowc no locale C");
+        check(win_mbsrtowcs(nullptr,&input,0,nullptr)==2&&*input=='A',"mbsrtowcs mede sem consumir");
+        check(win_mbsrtowcs(wide,&input,1,nullptr)==1&&*input=='\xff',"mbsrtowcs parcial");
+        check(win_mbsrtowcs(wide,&input,2,nullptr)==1&&!input&&wide[0]==255&&!wide[1]&&wide[2]==123,"mbsrtowcs retoma e termina");
+        char byte=0;
+        int32_t written=0;
+        check(!win_wcrtomb_s(&written,&byte,1,255,nullptr)&&written==1&&uint8_t(byte)==255,"wcrtomb_s no locale C");
+        check(win_wcrtomb(&byte,256,nullptr)==UINT64_MAX&&*win__errno()==42,"wcrtomb EILSEQ");
+    }
+    {
+        auto heap=win_HeapCreate(1,0,4096);
+        auto other=win_HeapCreate(0,0,0);
+        check(heap&&other&&heap!=other,"heaps privados distintos");
+        auto data=static_cast<uint8_t*>(win_HeapAlloc(heap,8,2048));
+        check(data&&data[0]==0&&win_HeapSize(heap,0,data)==2048,"HeapAlloc privado zerado");
+        if(data) {
+            data[0]=73;
+            check(!win_HeapFree(other,0,data)&&!win_HeapValidate(other,0,data),"rejeita bloco de outro heap");
+            check(!win_HeapReAlloc(heap,0,data,4097)&&data[0]==73,"limite preserva bloco anterior");
+            auto grown=static_cast<uint8_t*>(win_HeapReAlloc(heap,8,data,4096));
+            check(grown&&grown[0]==73&&!grown[4095],"HeapReAlloc privado preserva e zera");
+            check(grown&&win_HeapFree(heap,0,grown)&&!win_HeapFree(heap,0,grown),"rejeita segunda liberacao");
+        }
+        check(win_HeapAlloc(heap,0,4096)&&win_HeapDestroy(heap)&&!win_HeapAlloc(heap,0,1),"HeapDestroy invalida heap com blocos");
+        check(win_HeapDestroy(other)&&!win_HeapDestroy(win_GetProcessHeap()),"protege heap do processo");
+        char date[16]{};
+        int64_t epoch=0;
+        check(win__strftime_l(date,sizeof date,"%Y-%m-%d",win__localtime64(&epoch),nullptr)==10&&
+              !std::strcmp(date,"1970-01-01"),"formato de data do CRT");
+    }
     // Language and speech labels requested by Azimuth 1.0.4.
     {
         uint16_t label[128]={};
@@ -237,6 +282,26 @@ int main() {
         check(device.liveBytes==(16u<<20)&&device.liveCount==1&&device.peakBytes>=(80u<<20)&&device.typeBytes[3]==0&&device.typeBytes[1]==(16u<<20)&&
               device.allocatedSince==(80u<<20)&&device.freedSince==(64u<<20)&&device.largestLive==(16u<<20),"memoria Vulkan viva, pico e por tipo");
         hostVulkanMemoryFreed(0x2000);
+        VulkanRecovery recovery{};
+        hostVulkanReleaseCache(8192,&recovery);
+        hostVulkanReportRecovery(&recovery,8192,0,-2);
+        recovery.released=8192;
+        hostVulkanReportRecovery(&recovery,8192,0,0);
+        hostVulkanReportRecovery(&recovery,8192,0,-2);
+        auto totals=azimuth::gpu::vulkanMemoryStats();
+        check(totals.outOfMemory==3&&totals.retries==2&&totals.recovered==1&&totals.releasedBytes==16384,
+              "Vulkan: contagem de falhas, novas tentativas e recuperacoes");
+    }
+    {
+        constexpr size_t bytes=128u<<10;
+        auto before=azimuth::heapStats();
+        auto block=static_cast<uint8_t*>(azimuth::heapAlloc(bytes,64,false));
+        auto allocated=azimuth::heapStats();
+        check(block&&uintptr_t(block)%64==0&&azimuth::heapUsable(block)==bytes&&
+              allocated.arenaLive-before.arenaLive<=bytes+128,"cache de leitura: bloco compacto de 128 KiB alinhado");
+        azimuth::heapFree(block);
+        auto after=azimuth::heapStats();
+        check(after.arenaLive==before.arenaLive,"cache de leitura: devolucao do bloco compacto");
     }
     // Title 1.58: free blocks of 64 KiB or more give their pages back once out
     // of the quarantine, and are committed again when reused.
@@ -253,13 +318,16 @@ int main() {
               "blocos livres de 100 KiB devolvem suas paginas");
         bool intact=true;
         for(auto& b:big) {
-            b=azimuth::heapAlloc(Big,16,false);
+            b=azimuth::heapAlloc(Big,4096,false);
             std::memset(b,0x5a,Big);
-            intact=intact&&static_cast<uint8_t*>(b)[Big-1]==0x5a&&azimuth::heapUsable(b)==Big;
+            intact=intact&&uintptr_t(b)%4096==0&&static_cast<uint8_t*>(b)[Big-1]==0x5a&&azimuth::heapUsable(b)==Big;
         }
         auto reused=azimuth::heapStats();
         check(intact&&reused.recommits>=released.recommits+50&&reused.arenaReleased<released.arenaReleased,"blocos devolvidos voltam a ser usados com recommit");
         for(auto b:big)azimuth::heapFree(b);
+        auto returned=azimuth::heapStats();
+        check(returned.corruptions==reused.corruptions&&returned.arenaLive==released.arenaLive,
+              "blocos reutilizados com alinhamento maior voltam para a quarentena");
         azimuth::heapFree(big[0]);   // freed twice: refused, not listed again
         check(azimuth::heapStats().corruptions==reused.corruptions+1,"bloco liberado duas vezes recusado");
     }

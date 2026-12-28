@@ -97,6 +97,11 @@ extern "C" uint32_t win_FormatMessageW(uint32_t flags,const void*,uint32_t id,ui
 // A desktop process started without a console.
 extern "C" int32_t win_SetConsoleCtrlHandler(void*,int32_t){return 1;}
 extern "C" int32_t win_GetConsoleMode(void*,uint32_t*){setLastError(ErrorInvalidHandle);return 0;}
+extern "C" int32_t win_ReadConsoleW(void*,uint16_t*,uint32_t,uint32_t* readCount,void*) {
+    if(readCount)*readCount=0;
+    setLastError(ErrorInvalidHandle);
+    return 0;
+}
 extern "C" int32_t win_WriteConsoleW(void*,const uint16_t*,uint32_t,uint32_t* written,void*){if(written)*written=0;setLastError(ErrorInvalidHandle);return 0;}
 extern "C" uint32_t win_GetConsoleOutputCP(void){return 437;}
 extern "C" int32_t win_UnhandledExceptionFilter(void*){return 0;}   // EXCEPTION_CONTINUE_SEARCH
