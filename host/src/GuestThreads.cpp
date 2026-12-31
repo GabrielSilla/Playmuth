@@ -36,6 +36,7 @@ struct State {
     std::jmp_buf escape;
     void* originalGs=nullptr;
     uint32_t id=0,exitCode=0;
+    uint32_t lastPatchRetry=0;
     uintptr_t stackTop=0;   // a host frame above every engine frame: the end of what a report may read
     uintptr_t threadStackTop=0;   // the same on the thread's own stack, while a fiber's runs
 };
@@ -82,7 +83,15 @@ GuestOutcome runAsGuest(uint32_t threadId,bool mainThread,size_t stackSize,const
         {std::lock_guard<std::mutex> lock(runLock);--announced;late=stopping;if(!late)++live;}
         if(late){runChanged.notify_all();GuestOutcome outcome;outcome.end=GuestEnd::Stopped;return outcome;}
     }else {std::lock_guard<std::mutex> lock(runLock);++live;}
-    auto leave=[]{{std::lock_guard<std::mutex> lock(runLock);--live;}runChanged.notify_all();};
+    // Publish completion after the sampler registration, alternate stack
+    // and TEB have been destroyed, including on a failed setup.
+    struct GuestLifetime {
+        ~GuestLifetime(){
+            std::lock_guard<std::mutex> lock(runLock);
+            --live;
+            runChanged.notify_all();
+        }
+    } lifetime;
     {
         // The main thread draws the launcher and later runs the game: it goes first.
         auto scheduling=platform::shareCpu(mainThread);
@@ -91,13 +100,10 @@ GuestOutcome runAsGuest(uint32_t threadId,bool mainThread,size_t stackSize,const
     }
     char marker;
     auto top=(reinterpret_cast<uintptr_t>(&marker)+4095)&~uintptr_t(4095);
-    std::unique_ptr<ThreadBlock> owned;
     State state;state.id=threadId;state.stackTop=state.threadStackTop=reinterpret_cast<uintptr_t>(&marker);
-    try {
-        owned=std::make_unique<ThreadBlock>(*setup.process,reinterpret_cast<void*>(top),reinterpret_cast<void*>(top-stackSize+StackGuard),threadId);
-        if(setup.image)setup.image->initializeStaticTls(owned->staticTls(),ThreadBlock::TlsCapacity);
-        if(int error=platform::getGsBase(&state.originalGs))throw std::runtime_error("ler a base original do gs falhou, errno "+std::to_string(error));
-    }catch(...){leave();throw;}
+    auto owned=std::make_unique<ThreadBlock>(*setup.process,reinterpret_cast<void*>(top),reinterpret_cast<void*>(top-stackSize+StackGuard),threadId);
+    if(setup.image)setup.image->initializeStaticTls(owned->staticTls(),ThreadBlock::TlsCapacity);
+    if(int error=platform::getGsBase(&state.originalGs))throw std::runtime_error("ler a base original do gs falhou, errno "+std::to_string(error));
     auto& block=*owned;
     GuestOutcome outcome;
     Registered registered(threadId,reinterpret_cast<uintptr_t>(&marker),block.teb());
@@ -111,7 +117,7 @@ GuestOutcome runAsGuest(uint32_t threadId,bool mainThread,size_t stackSize,const
     sigaltstack(&alternate,nullptr);
     struct AltStackOff{~AltStackOff(){stack_t off{};off.ss_flags=SS_DISABLE;sigaltstack(&off,nullptr);}} altStackOff;
     current=&state;
-    if(int error=block.enter()){current=nullptr;leave();throw std::runtime_error("definir o gs falhou, errno "+std::to_string(error));}
+    if(int error=block.enter()){current=nullptr;throw std::runtime_error("definir o gs falhou, errno "+std::to_string(error));}
     switch(setjmp(state.escape)) {
         case 0:
             for(auto callback:setup.tlsCallbacks)guestCallTlsCallback(callback,engineBase(),mainThread?DllProcessAttach:DllThreadAttach);
@@ -133,8 +139,6 @@ GuestOutcome runAsGuest(uint32_t threadId,bool mainThread,size_t stackSize,const
     forgetThreadBlock(block);
     platform::setGsBase(state.originalGs);
     current=nullptr;
-    {std::lock_guard<std::mutex> lock(runLock);--live;}
-    runChanged.notify_all();
     return outcome;
 }
 void exitGuestThread(uint32_t code) {
@@ -238,6 +242,8 @@ void onFault(int number,siginfo_t* info,void* context) {
     rip=uint64_t(mc->mc_rip);rsp=uint64_t(mc->mc_rsp);err=uint64_t(mc->mc_err);trap=uint64_t(mc->mc_trapno);
 #endif
     if(number==SIGSEGV&&(err&2)&&win32::watchFault(reinterpret_cast<uint64_t>(info->si_addr)))return;
+    if(number==SIGSEGV&&current&&!inFault&&(err&0x11)==0x11&&
+       win32::retryImageFetch(reinterpret_cast<uint64_t>(info->si_addr),current->lastPatchRetry))return;
     // Tracking faults can occur in stores made by a guest VEH callback.
     // Recover those before applying the recursive-fault guard.
     if(inFault){
@@ -421,9 +427,13 @@ constexpr unsigned RingSize=64;
 // report can list what the other threads did too (a crash thread is rarely
 // the one that reports it).
 struct Ring {
-    uint32_t thread=0;unsigned next=0;const char* names[RingSize]{};
-    // The host functions entered and not yet returned (a callback into the engine nests them).
-    std::atomic<unsigned> depth{0};const char* active[8]{};
+    uint32_t thread=0;
+    std::atomic<uint64_t> next{0};
+    std::atomic<const char*> names[RingSize]{};
+    uint64_t lastReported=0; // periodic reports only, under ringsLock
+    // Only the owning thread enters and leaves these nested host calls.
+    unsigned depth=0;
+    const char* active[8]{};
     // Time inside the host (title 1.20, the open world ran at 11 frames a
     // second with 3.5 million host calls a second): the time-stamp counter at
     // each entry, the cycles per function (a small table by name pointer) and
@@ -457,13 +467,12 @@ bool plausibleName(const char* name) {
     auto p=reinterpret_cast<uintptr_t>(name);
     return p>=span.first&&p<span.second;
 }
-std::string describeRing(const Ring& ring,unsigned count) {
-    unsigned total=ring.next;
+std::string describeRing(const Ring& ring,unsigned count,uint64_t total) {
     if(count>RingSize)count=RingSize;
     if(count>total)count=total;
     std::string out;
-    for(unsigned n=total-count;n<total;++n) {
-        const char* name=ring.names[n%RingSize];if(!name)continue;
+    for(uint64_t n=total-count;n<total;++n) {
+        const char* name=ring.names[n%RingSize].load(std::memory_order_relaxed);if(!name)continue;
         if(!out.empty())out+=" ";
         out+=plausibleName(name)?name:"?";
     }
@@ -472,18 +481,17 @@ std::string describeRing(const Ring& ring,unsigned count) {
 }
 extern "C" void hostGateNamed(const char* name) {
     auto ring=ringOf();
-    ring->names[ring->next%RingSize]=name;
-    ++ring->next;
-    unsigned depth=ring->depth.load();
+    auto next=ring->next.load(std::memory_order_relaxed);
+    ring->names[next%RingSize].store(name,std::memory_order_relaxed);
+    ring->next.store(next+1,std::memory_order_release);
+    unsigned depth=ring->depth++;
     if(depth<8){ring->active[depth]=name;ring->entered[depth]=__builtin_ia32_rdtsc();}
-    ring->depth=depth+1;
     azimuth::leaveIfStopping();
 }
 extern "C" void hostLeave(int*) {
     auto ring=ringOf();
-    unsigned depth=ring->depth.load();
-    if(!depth)return;
-    ring->depth=--depth;
+    if(!ring->depth)return;
+    unsigned depth=--ring->depth;
     if(depth>=8)return;
     uint64_t cycles=__builtin_ia32_rdtsc()-ring->entered[depth];
     const char* name=ring->active[depth];
@@ -503,7 +511,10 @@ extern "C" void hostLeave(int*) {
         }
     }
 }
-std::string azimuth::recentHostCalls(unsigned count) {return describeRing(*ringOf(),count);}
+std::string azimuth::recentHostCalls(unsigned count) {
+    auto ring=ringOf();
+    return describeRing(*ring,count,ring->next.load(std::memory_order_relaxed));
+}
 // Where the host's time went since the last call: the functions with the most
 // time inside them (all threads), and the threads with the largest share of
 // their time inside the host. Cycles become seconds by the time-stamp counter's
@@ -554,13 +565,13 @@ std::string azimuth::hostTimeReport(unsigned count) {
     return out;
 }
 std::string azimuth::busiestThreads(double seconds,unsigned count) {
-    static std::map<Ring*,unsigned> before;
-    std::vector<std::pair<unsigned,Ring*>> deltas;
+    static std::map<Ring*,uint64_t> before;
+    std::vector<std::pair<uint64_t,Ring*>> deltas;
     unsigned long long total=0;
     {
         std::lock_guard<std::mutex> guard(ringsLock);
         for(auto ring:rings) {
-            unsigned now=ring->next,delta=now-before[ring];before[ring]=now;
+            uint64_t now=ring->next.load(std::memory_order_acquire),delta=now-before[ring];before[ring]=now;
             total+=delta;
             if(delta)deltas.push_back({delta,ring});
         }
@@ -571,16 +582,22 @@ std::string azimuth::busiestThreads(double seconds,unsigned count) {
     std::string out=text;
     for(size_t n=0;n<deltas.size()&&n<count;++n) {
         auto ring=deltas[n].second;
-        const char* last=ring->names[(ring->next+RingSize-1)%RingSize];
+        auto totalCalls=ring->next.load(std::memory_order_acquire);
+        const char* last=ring->names[(totalCalls-1)%RingSize].load(std::memory_order_relaxed);
         std::snprintf(text,sizeof text," thread %u: %.0f/s",ring->thread,double(deltas[n].first)/seconds);
         out+=text;out+=" (";out+=(last&&plausibleName(last))?last:"?";out+=")";
     }
     return out;
 }
-std::string azimuth::recentHostCallsAllThreads(unsigned count) {
+std::string azimuth::recentHostCallsAllThreads(unsigned count,bool changedOnly) {
     std::lock_guard<std::mutex> guard(ringsLock);
     std::string out;
-    for(auto ring:rings)out+="\n    thread "+std::to_string(ring->thread)+": "+describeRing(*ring,count);
+    for(auto ring:rings){
+        auto total=ring->next.load(std::memory_order_acquire);
+        if(changedOnly&&total==ring->lastReported)continue;
+        if(changedOnly)ring->lastReported=total;
+        out+="\n    thread "+std::to_string(ring->thread)+": "+describeRing(*ring,count,total);
+    }
     return out;
 }
 

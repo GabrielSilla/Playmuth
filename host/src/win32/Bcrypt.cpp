@@ -3,6 +3,7 @@
 // providers are a diagnostic stop. Handles live in the host's handle table.
 #include "Win32.h"
 #include <mutex>
+#include <optional>
 #include <random>
 #include "../Sha256.h"
 #include <cstring>
@@ -16,6 +17,16 @@ using namespace azimuth::win32;
 namespace {
 constexpr int32_t StatusSuccess=0,StatusInvalidHandle=int32_t(0xc0000008),StatusInvalidParameter=int32_t(0xc000000d);
 struct Algorithm:Object {azimuth::Hash::Kind kind;};
+// Windows 10 provides predefined algorithm handles without opening a
+// provider. They never enter the handle table and cannot be closed.
+std::optional<azimuth::Hash::Kind> algorithmKind(void* handle) {
+    switch(reinterpret_cast<uintptr_t>(handle)) {
+        case 0x31:return azimuth::Hash::Kind::Sha1;
+        case 0x41:return azimuth::Hash::Kind::Sha256;
+    }
+    if(auto provider=findHandleOf<Algorithm>(handle))return provider->kind;
+    return std::nullopt;
+}
 struct HashObject:Object {azimuth::Hash hash;explicit HashObject(azimuth::Hash::Kind kind):hash(kind){}};
 [[noreturn]] void unsupported(const std::string& what){stopGuest("bcrypt ainda sem adaptacao para este uso: "+what);}
 std::string text(const uint16_t* value){return value?utf8(value,length(value)):std::string("(nulo)");}
@@ -39,11 +50,11 @@ extern "C" int32_t win_BCryptCloseAlgorithmProvider(void* algorithm,uint32_t) {
 // The hash object buffer, when the engine passes one, is left unused: the
 // state lives in the host object.
 extern "C" int32_t win_BCryptCreateHash(void* algorithm,void** hash,uint8_t*,uint32_t,uint8_t* secret,uint32_t secretSize,uint32_t flags) {
-    auto a=findHandleOf<Algorithm>(algorithm);
-    if(!a)return StatusInvalidHandle;
+    auto kind=algorithmKind(algorithm);
+    if(!kind)return StatusInvalidHandle;
     if(!hash)return StatusInvalidParameter;
     if(secret||secretSize||flags)unsupported("BCryptCreateHash com segredo (HMAC) ou flags "+std::to_string(flags));
-    *hash=addHandle(std::make_shared<HashObject>(a->kind));
+    *hash=addHandle(std::make_shared<HashObject>(*kind));
     return StatusSuccess;
 }
 extern "C" int32_t win_BCryptHashData(void* hash,uint8_t* input,uint32_t size,uint32_t flags) {
@@ -58,6 +69,16 @@ extern "C" int32_t win_BCryptFinishHash(void* hash,uint8_t* output,uint32_t size
     if(flags||!output||size!=h->hash.size())return StatusInvalidParameter;
     auto digest=h->hash.finish();std::memcpy(output,digest.data(),digest.size());
     return StatusSuccess;
+}
+extern "C" int32_t win_BCryptHash(void* algorithm,uint8_t* secret,uint32_t secretSize,uint8_t* input,uint32_t size,uint8_t* output,uint32_t outputSize) {
+    if(secret||secretSize)return StatusInvalidParameter;
+    void* hash=nullptr;
+    auto result=win_BCryptCreateHash(algorithm,&hash,nullptr,0,nullptr,0,0);
+    if(result)return result;
+    result=win_BCryptHashData(hash,input,size,0);
+    if(!result)result=win_BCryptFinishHash(hash,output,outputSize,0);
+    win_BCryptDestroyHash(hash);
+    return result;
 }
 extern "C" int32_t win_BCryptDestroyHash(void* hash) {
     if(!findHandleOf<HashObject>(hash))return StatusInvalidHandle;
@@ -77,7 +98,7 @@ extern "C" int32_t win_BCryptGenRandom(void*,uint8_t* buffer,uint32_t size,uint3
 extern "C" int32_t win_BCryptGetProperty(void* object,const uint16_t* property,uint8_t* output,uint32_t size,uint32_t* result,uint32_t flags) {
     if(!property||!result||flags)return StatusInvalidParameter;
     size_t digest;
-    if(auto a=findHandleOf<Algorithm>(object))digest=azimuth::Hash(a->kind).size();
+    if(auto kind=algorithmKind(object))digest=azimuth::Hash(*kind).size();
     else if(auto h=findHandleOf<HashObject>(object))digest=h->hash.size();
     else return StatusInvalidHandle;
     auto name=text(property);

@@ -25,7 +25,11 @@ unsigned visits=0,order=0;int nestedFd=-1;
 __attribute__((ms_abi)) uint32_t unseal(void* value){
     auto p=static_cast<Pointers*>(value);++visits;
     CHECK(p->record->code==0xc0000005&&p->record->count==2);
-    CHECK(p->record->info[0]==1&&p->record->info[1]==reinterpret_cast<uint64_t>(sealed));
+    // MOVNTI targets the first byte. Bulk copies can store a later vector
+    // first, depending on the host libc's alignment and copy strategy.
+    CHECK(p->record->info[0]==1);
+    auto offset=p->record->info[1]-reinterpret_cast<uint64_t>(sealed);
+    CHECK(visits==1?offset==0:offset<16384);
     CHECK(order==1);order=2;
     if(nestedFd>=0){CHECK(azimuth::win32::watchedPread(nestedFd,auxiliary,4096,65536)==4096);CHECK(auxiliary[0]==0x5b);}
     auxiliary[0]=42; // A tracking fault while already inside the guest VEH.

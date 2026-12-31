@@ -967,7 +967,7 @@ struct PoolObject {
     std::shared_ptr<Waitable> target;
     Clock::time_point due=Clock::time_point::max();
     uint32_t period=0;             // ms
-    unsigned running=0;uint32_t threadId=0;uint64_t pendingWork=0;
+    unsigned running=0;uint64_t pendingWork=0;
     void* completion=nullptr;      // UnregisterWaitEx/DeleteTimerQueueTimer event, set when the thread ends
     std::shared_ptr<CompletionPort> port;   // TP_IO: the file's completions
     unsigned ioRunning=0;          // TP_IO: a packet taken, its callback not yet returned (under lockOf(port))
@@ -980,11 +980,54 @@ std::shared_ptr<PoolObject> poolObject(void* handle) {
     auto found=poolObjects.find(static_cast<PoolObject*>(handle));
     return found==poolObjects.end()?nullptr:found->second;
 }
+// Work handles can be created and closed every frame. Queue references keep
+// submitted callbacks alive after CloseThreadpoolWork releases the handle.
+std::mutex workLock;
+std::condition_variable workReady;
+std::deque<std::shared_ptr<PoolObject>> workQueue;
+bool startWorkers() {
+    static std::mutex startup;
+    static unsigned workers=0;
+    std::lock_guard<std::mutex> guard(startup);
+    if(workers)return true;
+    for(unsigned i=0;i<8;++i){
+        auto thread=win_CreateThread(nullptr,256u<<10,const_cast<void*>(guestPoolThreadStart),nullptr,0,nullptr);
+        if(!thread)break;
+        win_CloseHandle(thread);
+        ++workers;
+    }
+    log("Pool de trabalho: "+std::to_string(workers)+" threads compartilhadas");
+    return workers!=0;
+}
+void runWork(std::shared_ptr<PoolObject> work,std::unique_lock<std::mutex>& lock) {
+    --work->pendingWork;
+    ++work->running;
+    lock.unlock();
+    auto previous=activePool;
+    activePool=work.get();
+    char instance;
+    guestCall8(work->callback,uint64_t(&instance),uint64_t(work->context),reinterpret_cast<uint64_t>(work.get()),0,0,0,0,0);
+    activePool=previous;
+    lock.lock();
+    --work->running;
+    work->changed.notify_all();
+}
+void workLoop() {
+    std::unique_lock<std::mutex> lock(workLock);
+    for(;;){
+        if(azimuth::runStopping()){lock.unlock();azimuth::leaveIfStopping();lock.lock();}
+        if(workQueue.empty()){workReady.wait_for(lock,Slice);continue;}
+        auto work=std::move(workQueue.front());
+        workQueue.pop_front();
+        runWork(std::move(work),lock);
+    }
+}
 PoolObject* newPoolObject(PoolObject::Kind kind,void* callback,void* context,std::shared_ptr<CompletionPort> port=nullptr) {
+    if(kind==PoolObject::Work&&!startWorkers())return nullptr;
     auto object=std::make_shared<PoolObject>();
     object->kind=kind;object->callback=callback;object->context=context;object->port=std::move(port);
     {std::lock_guard<std::mutex> guard(poolLock);poolObjects[object.get()]=object;}
-    for(unsigned n=0;n<(kind==PoolObject::Work?4u:1u);++n){
+    if(kind!=PoolObject::Work){
         uint32_t id=0;
         auto thread=win_CreateThread(nullptr,256u<<10,const_cast<void*>(guestPoolThreadStart),object.get(),0,&id);
         if(!thread){
@@ -992,7 +1035,7 @@ PoolObject* newPoolObject(PoolObject::Kind kind,void* callback,void* context,std
             std::lock_guard<std::mutex> guard(poolLock);poolObjects.erase(object.get());
             setLastError(ErrorNotEnoughMemory);return nullptr;
         }
-        object->threadId=id;win_CloseHandle(thread);
+        win_CloseHandle(thread);
     }
     return object.get();
 }
@@ -1013,9 +1056,9 @@ void arm(PoolObject& o,std::shared_ptr<Waitable> target,Clock::time_point due,ui
 // Waits for the callbacks in flight, unless called from the object's own thread.
 void drain(PoolObject& o,bool cancel) {
     std::unique_lock<std::mutex> guard(o.lock);
-    if(cancel){o.armed=false;o.pendingWork=0;++o.generation;}
+    if(cancel){o.armed=false;++o.generation;}
     if(activePool==&o)return;
-    o.changed.wait(guard,[&]{return o.running==0&&(o.kind!=PoolObject::Work||o.pendingWork==0);});
+    o.changed.wait(guard,[&]{return o.running==0;});
 }
 void close(void* handle,void* completion,bool wait) {
     auto o=poolObject(handle);
@@ -1053,6 +1096,7 @@ void ioLoop(PoolObject& o) {
 }
 
 extern "C" uint32_t pool_ThreadMain(void* parameter) {
+    if(!parameter){workLoop();return 0;}
     std::shared_ptr<PoolObject> o;
     {std::lock_guard<std::mutex> guard(poolLock);auto f=poolObjects.find(static_cast<PoolObject*>(parameter));if(f!=poolObjects.end())o=f->second;}
     if(!o)return 0;
@@ -1060,13 +1104,8 @@ extern "C" uint32_t pool_ThreadMain(void* parameter) {
     static char instance;activePool=o.get();
     std::unique_lock<std::mutex> guard(o->lock);
     for(;;) {
-        o->changed.wait(guard,[&]{return o->closed||o->armed||o->pendingWork;});
-        if(o->closed&&(o->kind!=PoolObject::Work||!o->pendingWork))break;
-        if(o->kind==PoolObject::Work){
-            --o->pendingWork;++o->running;guard.unlock();
-            guestCall8(o->callback,uint64_t(&instance),uint64_t(o->context),reinterpret_cast<uint64_t>(o.get()),0,0,0,0,0);
-            guard.lock();--o->running;o->changed.notify_all();continue;
-        }
+        o->changed.wait(guard,[&]{return o->closed||o->armed;});
+        if(o->closed)break;
         uint64_t generation=o->generation;
         bool fired=false;uint32_t result=WaitTimeout;
         if(o->target) {
@@ -1239,10 +1278,35 @@ extern "C" void* win_CreateThreadpoolWork(void* callback,void* context,void*){
     return newPoolObject(PoolObject::Work,callback,context);
 }
 extern "C" void win_SubmitThreadpoolWork(void* work){
-    if(auto o=poolObject(work)){std::lock_guard<std::mutex> guard(o->lock);if(!o->closed){++o->pendingWork;o->changed.notify_one();}}
+    std::lock_guard<std::mutex> lock(workLock);
+    auto o=poolObject(work);
+    if(!o)return;
+    workQueue.push_back(o);
+    ++o->pendingWork;
+    workReady.notify_one();
 }
-extern "C" void win_WaitForThreadpoolWorkCallbacks(void* work,int32_t cancel){if(auto o=poolObject(work))drain(*o,cancel!=0);}
-extern "C" void win_CloseThreadpoolWork(void* work){close(work,nullptr,false);}
+extern "C" void win_WaitForThreadpoolWorkCallbacks(void* work,int32_t cancel){
+    auto o=poolObject(work);
+    if(!o)return;
+    std::unique_lock<std::mutex> lock(workLock);
+    if(cancel){
+        workQueue.erase(std::remove(workQueue.begin(),workQueue.end(),o),workQueue.end());
+        o->pendingWork=0;
+        o->changed.notify_all();
+    }
+    if(activePool==o.get())return;
+    // A worker waiting on a nested batch can help complete it even when
+    // every other worker is also waiting for its own child callbacks.
+    while(activePool&&activePool->kind==PoolObject::Work&&o->pendingWork){
+        workQueue.erase(std::find(workQueue.begin(),workQueue.end(),o));
+        runWork(o,lock);
+    }
+    o->changed.wait(lock,[&]{return !o->running&&!o->pendingWork;});
+}
+extern "C" void win_CloseThreadpoolWork(void* work){
+    std::lock_guard<std::mutex> guard(poolLock);
+    poolObjects.erase(static_cast<PoolObject*>(work));
+}
 
 // Thread pool I/O (Azimuth 1.0.2 gives it to the game's kernelx): the file is
 // bound to a port of the object's own, as CreateIoCompletionPort binds one.

@@ -131,21 +131,26 @@ void* mapped(size_t size,size_t alignment) {
 // (title 0.47: once the engine's small blocks had exhausted it, malloc refused
 // 64 KiB and pthread_create no longer returned), and it is what the launcher
 // froze on since title 0.35. Arenas are 64 MiB chunks of direct memory (mmap
-// on Linux); a block's size is rounded up to one of 68 classes (16-byte steps
-// to 256, then four per doubling) and a freed block goes to its class's list.
+// on Linux). The regular classes use 16-byte steps to 256, then four per
+// doubling. A freed block goes to its class's list.
 constexpr size_t ArenaChunk=64u<<20;
-constexpr unsigned Classes=68;
+// A 128 KiB read-cache buffer plus its header and alignment would otherwise
+// occupy 160 KiB. Keep the stride a multiple of the cache's 64-byte alignment.
+constexpr size_t CompactSize=(128u<<10)+128;
+constexpr unsigned CompactClass=68,Classes=CompactClass+1;
 // Shards: each thread uses one of 16 arenas, each with its own lock (title
 // 0.49: the 15 threads compiling the launcher's pipelines spent their time in
 // malloc and free, all waiting on one lock, and the launcher with them).
 constexpr unsigned Shards=16;
 unsigned classOf(size_t total) {
     if(total<=256)return unsigned((total+15)/16)-1;
+    if(total>(128u<<10)&&total<=CompactSize)return CompactClass;
     unsigned bits=63-unsigned(__builtin_clzll(total-1));
     return 16+(bits-8)*4+unsigned(((total-1)>>(bits-2))&3);
 }
 size_t classSize(unsigned index) {
     if(index<16)return size_t(index+1)*16;
+    if(index==CompactClass)return CompactSize;
     unsigned bits=8+(index-16)/4,step=(index-16)%4;
     return (size_t(1)<<bits)+(step+1)*((size_t(1)<<bits)/4);
 }
@@ -376,6 +381,9 @@ void* takeFree(Arena& a,unsigned index,size_t size,void*& broken,bool& released)
     auto next=reinterpret_cast<void*>(words[1]);
     if(freeMark(words[0])&&words[2]==checkOf(head,next)) {
         a.lists[index]=next;released=words[0]==MagicReleased;
+        // For aligned allocations the new header may start after the list
+        // marker. A stale marker makes toArena reject the next valid free.
+        std::memset(head,0,sizeof(uint64_t));
         arenaFree.fetch_sub(size,std::memory_order_relaxed);classFree[index].fetch_sub(size,std::memory_order_relaxed);
         return head;
     }
@@ -497,6 +505,45 @@ bool toArena(void* raw,unsigned index,unsigned shard) {
     }
     return true;
 }
+}
+size_t releaseCachedPages(size_t requested) noexcept {
+#if defined(__linux__)
+    (void)requested;
+    return 0;
+#else
+    if(!requested)return 0;
+    std::lock_guard<std::mutex> guard(pageLock);
+    // Only unmapped pages belong to this reserve. On GPU OOM, join adjacent
+    // runs before returning memory: scattered pages cannot back one surface.
+    std::sort(reserveRun,reserveRun+reserveCount,[](PageRun a,PageRun b){return a.physical<b.physical;});
+    unsigned merged=0;
+    for(unsigned i=0;i<reserveCount;++i) {
+        auto run=reserveRun[i];
+        if(merged&&reserveRun[merged-1].physical+int64_t(reserveRun[merged-1].length)==run.physical)
+            reserveRun[merged-1].length+=run.length;
+        else reserveRun[merged++]=run;
+    }
+    reserveCount=merged;
+    // Try the largest spans first. Bound kernel calls under pageLock and
+    // keep any pages the kernel refuses to release.
+    constexpr unsigned maxRuns=256;
+    std::sort(reserveRun,reserveRun+reserveCount,[](PageRun a,PageRun b){return a.length<b.length;});
+    const size_t target=(std::min(requested,reserveTotal)+PageSize-1)/PageSize*PageSize;
+    size_t released=0;
+    unsigned attempts=0;
+    for(unsigned i=reserveCount;i && attempts<maxRuns && released<target;++attempts) {
+        auto& run=reserveRun[--i];
+        const size_t bytes=std::min(run.length,target-released);
+        if(sceKernelReleaseDirectMemory(run.physical,bytes)<0)continue;
+        released+=bytes;
+        run.physical+=int64_t(bytes);
+        run.length-=bytes;
+        if(!run.length)run=reserveRun[--reserveCount];
+    }
+    reserveTotal-=released;
+    reserveBytes.store(reserveTotal,std::memory_order_relaxed);
+    return released;
+#endif
 }
 void* heapAlloc(size_t size,size_t alignment,bool zero) noexcept {
     if(alignment<16)alignment=16;

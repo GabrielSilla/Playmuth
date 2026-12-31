@@ -303,6 +303,32 @@ bool windowClientSize(void* window,int& width,int& height) {
 }
 }
 
+extern "C" uint16_t win_RegisterClassW(const void* argument) {
+    if(!argument){setLastError(ErrorInvalidParameter);return 0;}
+    // WNDCLASSW has padding after style and no cbSize or small icon.
+    WndClassEx wc{};
+    wc.size=sizeof wc;
+    auto bytes=static_cast<const uint8_t*>(argument);
+    std::memcpy(&wc.style,bytes,sizeof wc.style);
+    std::memcpy(reinterpret_cast<uint8_t*>(&wc)+8,bytes+8,offsetof(WndClassEx,smallIcon)-8);
+    return win_RegisterClassExW(&wc);
+}
+extern "C" int32_t win_UnregisterClassW(const uint16_t* name, void* instance) {
+    auto& w=W();
+    std::lock_guard<std::mutex> lock(w.mutex);
+    for(auto it=w.classes.begin();it!=w.classes.end();++it) {
+        const auto& cls=it->second;
+        if(cls.instance!=instance)continue;
+        if(isAtom(name)?cls.atom!=uintptr_t(name):it->first!=key(name))continue;
+        for(const auto& window:w.windows) {
+            if(window.second.atom==cls.atom){setLastError(1412);return 0;}
+        }
+        w.classes.erase(it);
+        return 1;
+    }
+    setLastError(1411);
+    return 0;
+}
 extern "C" uint16_t win_RegisterClassExW(const void* argument) {
     auto wc=static_cast<const WndClassEx*>(argument);
     if(!wc||wc->size!=sizeof(WndClassEx)||!wc->proc||!wc->className){setLastError(ErrorInvalidParameter);return 0;}

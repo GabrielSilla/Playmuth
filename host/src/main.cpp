@@ -38,6 +38,11 @@
 #include <thread>
 #include <unistd.h>
 
+#ifdef AZIMUTH_TITLE
+extern "C" int sceSystemServiceLoadExec(const char* path,char* const argv[]);
+[[noreturn]] void quitToHome();
+#endif
+
 namespace azimuth {
 namespace {
 constexpr size_t MainStackSize=8u<<20;
@@ -341,6 +346,9 @@ std::string memoryReport() {
     line+=" | GPU "+mib(device.liveBytes)+" MiB em "+std::to_string(device.liveCount)+" alocacoes (pico "+mib(device.peakBytes)+
           ", maior "+mib(device.largestLive)+", +"+mib(device.allocatedSince)+"/-"+mib(device.freedSince)+" MiB desde o ultimo relatorio"+
           (types.empty()?"":"; "+types)+(device.failures?", falhas "+std::to_string(device.failures)+", ultima de "+std::to_string(device.lastFailedSize>>10)+" KiB":"")+")";
+    line+=" | "+win32::readCacheReport()+" | OOM Vulkan "+std::to_string(device.outOfMemory)+
+          ", novas tentativas "+std::to_string(device.retries)+", recuperadas "+std::to_string(device.recovered)+
+          ", devolvidos "+std::to_string(device.releasedBytes>>10)+" KiB, tempo maximo "+std::to_string(device.maxRecoveryUs)+" us";
     if(used&&complete)line+=" | nao explicado "+(used>=known?mib(used-known):"-"+mib(known-used))+" MiB";
     if(heap.corruptions)line+=" | avisos do alocador "+std::to_string(heap.corruptions);
     return line;
@@ -500,12 +508,14 @@ int main(int argc,char** argv) {
                         note(win32::watchStageReport());
                         note(win32::bulkWriteReport());
                         note(win32::repeatedAudioReport());
+                        note(win32::audioTimingReport());
                         note(win32::handleContentionReport());
                         note(win32::directReleaseReport());
                         note(memoryReport());
                         for(auto& event:win32::memorySlowEvents())note(event);
                     }
-                    note("Estado do motor ("+std::to_string(dump)+"): ultimas chamadas por thread:"+recentHostCallsAllThreads(24));
+                    auto changes=recentHostCallsAllThreads(24,true);
+                    if(!changes.empty())note("Estado do motor ("+std::to_string(dump)+"): chamadas por thread com atividade:"+changes);
                 }
             }).detach();
             for(;;) {
@@ -513,12 +523,27 @@ int main(int argc,char** argv) {
                 if(waitForStop(100)||run.mainDone)break;
                 loopStage=2;frames.save();
             }
+#ifdef AZIMUTH_TITLE
+            // A clean process exit needs neither a final frame nor a guest join.
+            if(stopInfo().action==StopInfo::Action::Home)quitToHome();
+#endif
             if(runStopping()&&!waitForGuestThreads(3000))
                 note("Threads do motor ainda ativas depois da parada: "+std::to_string(liveGuestThreads()));
             frames.serial=0;frames.save(true);
             if(frames.saved)note("Quadros do launcher gravados: "+std::to_string(frames.saved)+" (o ultimo fica em frame.png)");
             if(!run.error.empty())throw std::runtime_error(run.error);
             auto stop=stopInfo();
+#ifdef AZIMUTH_TITLE
+            // Replace the entire title so the guest address space, graphics
+            // device and host workers all belong to a single game session.
+            if(stop.action==StopInfo::Action::Launcher) {
+                note("Quit to Launcher: reiniciando Playmuth, pid="+std::to_string(getpid()));
+                flushNotes(false);
+                char* args[]={nullptr};
+                int result=sceSystemServiceLoadExec("/app0/eboot.bin",args);
+                throw std::runtime_error("Quit to Launcher: sceSystemServiceLoadExec retornou "+hex(uint32_t(result)));
+            }
+#endif
             if(stop.missingImport) {
                 auto name=importName(stop.slot);
                 note("IMPORT SEM ADAPTACAO CHAMADO: "+name+" (import "+std::to_string(stop.slot)+"), chamado de "+describe(stop.returnAddress)+

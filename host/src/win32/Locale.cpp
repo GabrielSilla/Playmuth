@@ -87,6 +87,48 @@ int32_t mapString(uint32_t flags,const uint16_t* source,int32_t sourceCount,uint
     return output(value,target,targetCount);
 }
 
+// Azimuth asks for English names of the text and speech options independently
+// of the process locale. Use the tag itself when a name is unavailable.
+struct LocaleLabel {const char16_t* code;const char16_t* name;};
+constexpr LocaleLabel languages[]={
+    {u"ar",u"Arabic"},{u"cs",u"Czech"},{u"de",u"German"},{u"en",u"English"},
+    {u"es",u"Spanish"},{u"fr",u"French"},{u"he",u"Hebrew"},{u"hu",u"Hungarian"},
+    {u"it",u"Italian"},{u"ja",u"Japanese"},{u"ko",u"Korean"},{u"nl",u"Dutch"},
+    {u"pl",u"Polish"},{u"pt",u"Portuguese"},{u"ru",u"Russian"},{u"tr",u"Turkish"},
+    {u"zh",u"Chinese"},{u"zh-hans",u"Chinese (Simplified)"},{u"zh-hant",u"Chinese (Traditional)"}
+};
+constexpr LocaleLabel regions[]={
+    {u"ae",u"United Arab Emirates"},{u"ar",u"Argentina"},{u"at",u"Austria"},{u"au",u"Australia"},
+    {u"be",u"Belgium"},{u"br",u"Brazil"},{u"ca",u"Canada"},{u"ch",u"Switzerland"},
+    {u"cl",u"Chile"},{u"cn",u"China"},{u"co",u"Colombia"},{u"cz",u"Czechia"},
+    {u"de",u"Germany"},{u"es",u"Spain"},{u"fr",u"France"},{u"gb",u"United Kingdom"},
+    {u"gr",u"Greece"},{u"hk",u"Hong Kong"},{u"hu",u"Hungary"},{u"ie",u"Ireland"},
+    {u"il",u"Israel"},{u"in",u"India"},{u"it",u"Italy"},{u"jp",u"Japan"},
+    {u"kr",u"Korea"},{u"mx",u"Mexico"},{u"nl",u"Netherlands"},{u"nz",u"New Zealand"},
+    {u"pl",u"Poland"},{u"pt",u"Portugal"},{u"ru",u"Russia"},{u"sa",u"Saudi Arabia"},
+    {u"sg",u"Singapore"},{u"sk",u"Slovakia"},{u"tr",u"Türkiye"},{u"tw",u"Taiwan"},
+    {u"us",u"United States"},{u"za",u"South Africa"}
+};
+std::u16string englishLabel(const uint16_t* locale,uint32_t type) {
+    auto original=locale&&*locale?fromGuest(locale):std::u16string(u"en-US");
+    auto tag=original;
+    for(auto& c:tag)c=c==u'_'?u'-':lower(c);
+    auto split=tag.rfind(u'-');
+    std::u16string region;
+    if(split!=tag.npos&&tag.size()-split==3) {
+        region=original.substr(split+1);
+        for(auto& entry:regions)if(tag.compare(split+1,2,entry.code)==0){region=entry.name;break;}
+        tag.resize(split);
+    }
+    if(type==0x1002)return region;
+    for(auto& entry:languages) {
+        if(tag!=entry.code)continue;
+        if(type==0x1001||region.empty())return entry.name;
+        return std::u16string(entry.name)+u" ("+region+u")";
+    }
+    return original;
+}
+
 // LCTYPE values of English (United States). Numbers also answer LOCALE_RETURN_NUMBER.
 struct Item {uint32_t type;const char16_t* value;};
 const Item enUs[]={
@@ -164,6 +206,20 @@ extern "C" int32_t win_EnumSystemLocalesEx(void* callback,uint32_t,uint64_t para
 // No date or time formats: the C runtime falls back to its own.
 extern "C" int32_t win_GetDateFormatEx(const uint16_t*,uint32_t,const void*,const uint16_t*,uint16_t*,int32_t,const uint16_t*){setLastError(ErrorNotSupported);return 0;}
 extern "C" int32_t win_GetTimeFormatEx(const uint16_t*,uint32_t,const void*,const uint16_t*,uint16_t*,int32_t){setLastError(ErrorNotSupported);return 0;}
+extern "C" uint32_t win_CharLowerBuffW(uint16_t* text,uint32_t count) {
+    if(!text)return 0;
+    for(uint32_t i=0;i<count;++i)text[i]=lower(text[i]);
+    return count;
+}
+extern "C" int32_t win_CompareStringW(uint32_t,uint32_t flags,const uint16_t* first,int32_t firstCount,const uint16_t* second,int32_t secondCount) {
+    return win_CompareStringEx(nullptr,flags,first,firstCount,second,secondCount,nullptr,nullptr,0);
+}
+extern "C" int32_t win_GetDateFormatW(uint32_t,uint32_t flags,const void* date,const uint16_t* format,uint16_t* buffer,int32_t count) {
+    return win_GetDateFormatEx(nullptr,flags,date,format,buffer,count,nullptr);
+}
+extern "C" int32_t win_GetTimeFormatW(uint32_t,uint32_t flags,const void* time,const uint16_t* format,uint16_t* buffer,int32_t count) {
+    return win_GetTimeFormatEx(nullptr,flags,time,format,buffer,count);
+}
 extern "C" uint32_t win_GetUserDefaultLCID(void){return 0x409;}
 namespace {const std::u16string userLocale(u"en-US",6);}   // with its terminator
 extern "C" int32_t win_GetUserDefaultLocaleName(uint16_t* name,int32_t nameCount){return output(userLocale,name,nameCount);}
@@ -178,7 +234,18 @@ extern "C" int32_t win_ResolveLocaleName(const uint16_t*,uint16_t* resolved,int3
     return output(userLocale,resolved,resolvedCount);
 }
 extern "C" int32_t win_GetLocaleInfoW(uint32_t,uint32_t type,uint16_t* data,int32_t dataCount){return localeInfo(type,data,dataCount);}
-extern "C" int32_t win_GetLocaleInfoEx(const uint16_t*,uint32_t type,uint16_t* data,int32_t dataCount){return localeInfo(type,data,dataCount);}
+extern "C" int32_t win_GetLocaleInfoEx(const uint16_t* locale,uint32_t type,uint16_t* data,int32_t dataCount) {
+    const uint32_t base=type&0x0fffffff;
+    if(base!=0x1001&&base!=0x1002&&base!=0x72)return localeInfo(type,data,dataCount);
+    if(type&0x20000000){setLastError(ErrorInvalidFlags);return 0;}
+    if(dataCount<0||(dataCount&&!data)){setLastError(ErrorInvalidParameter);return 0;}
+    auto label=englishLabel(locale,base);
+    // Azimuth adds parentheses on any successful country lookup, even
+    // for a neutral tag such as "en" that has no country suffix.
+    if(base==0x1002&&label.empty()){setLastError(ErrorInvalidFlags);return 0;}
+    label+=u'\0';
+    return output(label,data,dataCount);
+}
 // The host's one locale: en-US for any name.
 extern "C" uint32_t win_LocaleNameToLCID(const uint16_t* name,uint32_t){return name?0x409:0x400;}
 // The host's one locale's name, for any LCID.

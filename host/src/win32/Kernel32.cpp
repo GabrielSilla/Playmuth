@@ -10,13 +10,17 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 #include <pthread.h>
+#include <sys/stat.h>
 #include <vector>
 #include <unistd.h>
 
@@ -27,6 +31,7 @@
 namespace azimuth::win32 {
 namespace {
 Process current;
+int64_t processStart=0;
 // Windows x64 TEB offsets.
 constexpr size_t TebProcessId=0x40,TebThreadId=0x48,TebLastError=0x68,TebTlsSlots=0x1480,TebFlsData=0x17c8;
 template<class T>T read(const uint8_t* at){T value;std::memcpy(&value,at,sizeof value);return value;}
@@ -38,8 +43,75 @@ int64_t clockNs(clockid_t clock) {
     return int64_t(now.tv_sec)*1000000000LL+now.tv_nsec;
 }
 }
-void configure(const Process& process){current=process;}
+void configure(const Process& process){
+    current=process;
+    processStart=clockNs(CLOCK_REALTIME)/100+UnixToFileTime;
+}
 const Process& process(){return current;}
+// Extra Options scans the game-specific layout before plugins start.
+// Share generated car archives from the legacy layout only when the
+// destination folder has no car files of its own.
+static void mountGeneratedCars() {
+    const std::u16string root=uR"(E:\PC\FH2\mods\)";
+    std::vector<std::string> entries;
+    int error=0;
+    if(!listFolder(hostPath(root),entries,error))return;
+    auto folder=std::find_if(entries.begin(),entries.end(),isGeneratedCarFolder);
+    if(folder==entries.end())return;
+    auto relative=utf16(*folder)+uR"(\media\cars)";
+    auto cars=root+uR"(Forza Horizon 2\)"+relative;
+    auto generated=hostPath(root+relative);
+    entries.clear();
+    if(generated.empty()||!listFolder(generated,entries,error))return;
+    if(std::none_of(entries.begin(),entries.end(),[](const std::string& name){
+        return name.size()>4&&name.compare(name.size()-4,4,".zip")==0;
+    }))return;
+    entries.clear();
+    auto destination=hostPath(cars);
+    if(destination.empty())return;
+    if(!listFolder(destination,entries,error)){
+        // Console opendir can report EPERM even for a missing directory.
+        struct stat info{};
+        if(stat(destination.c_str(),&info)==0||errno!=ENOENT)return;
+    }
+    for(const auto& entry:entries)
+        if(entry!="."&&entry!=".."&&entry!="about this folder.txt")return;
+    current.mounts.insert(current.mounts.begin(),Mount{cars,generated});
+    log("FH2: carros gerados montados para Extra Options: "+generated);
+}
+
+// The v2.7 platform looks for FH2\Mount beside azimuth.exe. Set up its
+// alias on the first guest thread, before WinMM starts any plugin threads.
+void mountFh2ModFolder() {
+    auto installed=[](const char16_t* path){
+        struct stat info{};
+        return stat(hostPath(path).c_str(),&info)==0&&S_ISREG(info.st_mode);
+    };
+    if(!installed(u"E:\\PC\\FH2\\mods\\FH2 Mod Platform\\plugins\\FH2ModPlatform.dll")&&
+       !installed(u"E:\\PC\\FH2\\mods\\Forza Horizon 2\\FH2 Mod Platform\\plugins\\FH2ModPlatform.dll"))return;
+    mountGeneratedCars();
+    const std::u16string mount=u"E:\\PC\\FH2\\FH2\\Mount";
+    if(!access(hostPath(mount).c_str(),F_OK))return;
+    auto wide=[](const char16_t* value){return reinterpret_cast<const uint16_t*>(value);};
+    uint16_t folder[1024]{};
+    auto count=win_GetPrivateProfileStringW(wide(u"title-1a96545b"),wide(u"folder"),nullptr,
+                                            folder,1024,wide(u"E:\\PC\\FH2\\data\\azimuth.ini"));
+    if(!count||count>=1023)return;
+    auto guest=fullPath(fromGuest(folder));
+    // The launcher can store either the package folder or Mount itself.
+    auto hasMedia=[](const std::u16string& root){
+        auto media=hostPath(root+u"\\media\\Stripped\\StringTables");
+        return !media.empty()&&access(media.c_str(),F_OK)==0;
+    };
+    if(!hasMedia(guest)){
+        guest=fullPath(guest+u"\\Mount");
+        if(!hasMedia(guest))return;
+    }
+    auto path=hostPath(guest);
+    if(path.empty())return;
+    current.mounts.insert(current.mounts.begin(),Mount{mount,path});
+    log("FH2 Mod Platform: pasta do jogo montada em FH2\\Mount: "+path);
+}
 uint8_t* teb(){uint8_t* self;__asm__ volatile("movq %%gs:0x30,%0":"=r"(self));return self;}
 void setLastError(uint32_t error){write<uint32_t>(teb()+TebLastError,error);}
 size_t length(const uint16_t* text){size_t n=0;if(text)while(text[n])++n;return n;}
@@ -191,6 +263,14 @@ extern "C" int32_t win_GetCurrentPackageFullName(uint32_t* length,uint16_t*){ret
 extern "C" int32_t win_GetCurrentPackageFamilyName(uint32_t* length,uint16_t*){return noPackage(length);}
 extern "C" uint32_t win_GetCurrentThreadId(void){return uint32_t(read<uint64_t>(teb()+TebThreadId));}
 extern "C" void* win_GetCurrentProcess(void){return reinterpret_cast<void*>(intptr_t(-1));}
+extern "C" int32_t win_GetProcessTimes(void* handle,int64_t* creation,int64_t* exit,int64_t* kernel,int64_t* user) {
+    if(handle!=win_GetCurrentProcess()){setLastError(ErrorInvalidHandle);return 0;}
+    if(!creation||!exit||!kernel||!user){setLastError(ErrorInvalidParameter);return 0;}
+    *creation=processStart;
+    *exit=*kernel=0;
+    *user=clockNs(CLOCK_PROCESS_CPUTIME_ID)/100;
+    return 1;
+}
 extern "C" void* win_GetCurrentThread(void){return reinterpret_cast<void*>(intptr_t(-2));}
 extern "C" uint32_t win_GetLastError(void){return read<uint32_t>(teb()+TebLastError);}
 extern "C" void win_SetLastError(uint32_t error){setLastError(error);}
@@ -222,11 +302,17 @@ extern "C" int32_t win_GetVersionExW(void* info) {
 }
 namespace {std::atomic<void*> unhandledFilter{nullptr};}
 extern "C" void* win_SetUnhandledExceptionFilter(void* filter){return unhandledFilter.exchange(filter);}
+[[noreturn]] static void stopProcess(const char* function,uint32_t code) {
+    azimuth::StopInfo stop;
+    stop.reason=std::string("o motor chamou ")+function+", codigo "+std::to_string(code);
+    if(code==0)stop.action=azimuth::StopInfo::Action::Home;
+    azimuth::stopRun(std::move(stop));
+}
 extern "C" int32_t win_TerminateProcess(void* process,uint32_t code) {
     if(process!=win_GetCurrentProcess()){setLastError(ErrorInvalidHandle);return 0;}
-    stopGuest("o motor chamou TerminateProcess, codigo "+std::to_string(code));
+    stopProcess("TerminateProcess",code);
 }
-extern "C" void win_ExitProcess(uint32_t code){stopGuest("o motor chamou ExitProcess, codigo "+std::to_string(code));}
+extern "C" void win_ExitProcess(uint32_t code){stopProcess("ExitProcess",code);}
 
 // ---- Synchronization ----------------------------------------------------
 // Blocking acquisitions wake every 100 ms: once the run is stopping, the
@@ -388,6 +474,7 @@ extern "C" void win_ReleaseSRWLockShared(void* lock) {
     if(__atomic_sub_fetch(srwWord(lock),2,__ATOMIC_SEQ_CST)==0)srwWake(lock);
 }
 extern "C" uint8_t win_TryAcquireSRWLockExclusive(void* lock){return tryExclusive(lock);}
+extern "C" uint8_t win_TryAcquireSRWLockShared(void* lock){return tryShared(lock);}
 extern "C" void win_InitializeSListHead(void* head){std::memset(head,0,16);}
 // Interlocked singly linked lists: SLIST_HEADER holds the first entry at 0 and
 // the depth at 8; an entry's first 8 bytes point to the next. One lock for all.
@@ -484,12 +571,31 @@ extern "C" int32_t win_TlsSetValue(uint32_t index,void* value) {
 }
 
 // ---- Heap ---------------------------------------------------------------
-// One process heap over malloc. Each block carries its size in a 16-byte
+// Each block carries its size in a 16-byte
 // header, keeping the 16-byte alignment Windows heap blocks have.
 namespace {
 constexpr uint32_t HeapZeroMemory=0x8,HeapReallocInPlaceOnly=0x10;
 constexpr size_t Header=16;
 char processHeap;
+struct PrivateHeap {
+    uint64_t limit=0,used=0;
+    std::unordered_set<const void*> blocks;
+    bool fits(uint64_t size,uint64_t previous=0) const {
+        return !limit||size<=limit-(used-previous);
+    }
+};
+std::mutex privateHeapMutex;
+std::unordered_map<void*,PrivateHeap> privateHeaps;
+uintptr_t nextHeap=0x10000;
+// Ordinary process allocations never take the private heap lock. Some
+// internal callers use null as shorthand for the process heap.
+bool isPrivate(void* handle){return handle&&handle!=&processHeap;}
+PrivateHeap* lookupHeap(void* handle,const void* block=nullptr) {
+    auto it=privateHeaps.find(handle);
+    if(it==privateHeaps.end()){setLastError(ErrorInvalidHandle);return nullptr;}
+    if(block&&!it->second.blocks.count(block)){setLastError(ErrorInvalidParameter);return nullptr;}
+    return &it->second;
+}
 uint8_t* blockHeader(const void* block){return static_cast<uint8_t*>(const_cast<void*>(block))-Header;}
 void* allocate(uint64_t size,bool zero) {
     void* raw=size>uint64_t(1)<<40?nullptr:azimuth::heapAlloc(size+Header,16,false);
@@ -500,12 +606,35 @@ void* allocate(uint64_t size,bool zero) {
 }
 }
 extern "C" void* win_GetProcessHeap(void){return &processHeap;}
+extern "C" void* win_HeapCreate(uint32_t flags,uint64_t initial,uint64_t maximum) {
+    if((maximum&&initial>maximum)||(flags&~5u)){setLastError(ErrorInvalidParameter);return nullptr;}
+    std::lock_guard<std::mutex> lock(privateHeapMutex);
+    auto handle=reinterpret_cast<void*>(nextHeap++);
+    privateHeaps[handle].limit=maximum;
+    return handle;
+}
+extern "C" int32_t win_HeapDestroy(void* heap) {
+    PrivateHeap released;
+    {
+        std::lock_guard<std::mutex> lock(privateHeapMutex);
+        auto pool=lookupHeap(heap);
+        if(!pool)return 0;
+        released=std::move(*pool);
+        privateHeaps.erase(heap);
+    }
+    for(auto block:released.blocks)azimuth::heapFree(blockHeader(block));
+    return 1;
+}
 // HeapCompatibilityInformation (0): 2, the low-fragmentation heap, as on Windows 10.
 extern "C" int32_t win_HeapQueryInformation(void*,uint32_t kind,void* info,uint64_t size,uint64_t* returned) {
     if(kind!=0||!info||size<4){setLastError(ErrorInvalidParameter);return 0;}
     uint32_t value=2;std::memcpy(info,&value,4);if(returned)*returned=4;return 1;
 }
-extern "C" int32_t win_HeapValidate(void*,uint32_t,const void*){return 1;}
+extern "C" int32_t win_HeapValidate(void* heap,uint32_t,const void* block) {
+    if(!isPrivate(heap))return 1;
+    std::lock_guard<std::mutex> lock(privateHeapMutex);
+    return lookupHeap(heap,block)!=nullptr;
+}
 extern "C" uint64_t win_HeapCompact(void*,uint32_t){return 1u<<20;}
 extern "C" int32_t win_HeapWalk(void*,void*){setLastError(259);return 0;}   // ERROR_NO_MORE_ITEMS
 // Code addresses on the calling thread's stack (the engine, the game and the
@@ -523,7 +652,16 @@ std::string stackCallers() {
     }
     return out;
 }
-extern "C" void* win_HeapAlloc(void*,uint32_t flags,uint64_t size) {
+extern "C" void* win_HeapAlloc(void* heap,uint32_t flags,uint64_t size) {
+    if(isPrivate(heap)) {
+        std::lock_guard<std::mutex> lock(privateHeapMutex);
+        auto pool=lookupHeap(heap);
+        if(!pool)return nullptr;
+        if(!pool->fits(size)){setLastError(ErrorNotEnoughMemory);return nullptr;}
+        auto block=allocate(size,flags&HeapZeroMemory);
+        if(block){pool->blocks.insert(block);pool->used+=size;}
+        return block;
+    }
     auto block=allocate(size,flags&HeapZeroMemory);
     // Large blocks, with who asked (title 0.81: the game's pool of 10-byte
     // records wrote far past the table it had been given).
@@ -533,19 +671,52 @@ extern "C" void* win_HeapAlloc(void*,uint32_t flags,uint64_t size) {
     }
     return block;
 }
-extern "C" int32_t win_HeapFree(void*,uint32_t,void* block){if(block)azimuth::heapFree(blockHeader(block));return 1;}
-extern "C" uint64_t win_HeapSize(void*,uint32_t,const void* block) {
+extern "C" int32_t win_HeapFree(void* heap,uint32_t,void* block) {
+    if(!block)return 1;
+    if(isPrivate(heap)) {
+        std::lock_guard<std::mutex> lock(privateHeapMutex);
+        auto pool=lookupHeap(heap,block);
+        if(!pool)return 0;
+        pool->blocks.erase(block);
+        pool->used-=read<uint64_t>(blockHeader(block));
+    }
+    azimuth::heapFree(blockHeader(block));
+    return 1;
+}
+extern "C" uint64_t win_HeapSize(void* heap,uint32_t,const void* block) {
     if(!block){setLastError(ErrorInvalidParameter);return ~uint64_t(0);}
+    if(isPrivate(heap)) {
+        std::lock_guard<std::mutex> lock(privateHeapMutex);
+        if(!lookupHeap(heap,block))return UINT64_MAX;
+        return read<uint64_t>(blockHeader(block));
+    }
     return read<uint64_t>(blockHeader(block));
 }
 extern "C" void* win_HeapReAlloc(void* heap,uint32_t flags,void* block,uint64_t size) {
     if(!block)return win_HeapAlloc(heap,flags,size);
+    std::unique_lock<std::mutex> lock(privateHeapMutex,std::defer_lock);
+    PrivateHeap* pool=nullptr;
+    if(isPrivate(heap)) {
+        lock.lock();
+        pool=lookupHeap(heap,block);
+        if(!pool)return nullptr;
+    }
     uint64_t old=read<uint64_t>(blockHeader(block));
-    if(size<=old&&(flags&HeapReallocInPlaceOnly)){write<uint64_t>(blockHeader(block),size);return block;}
+    if(pool&&!pool->fits(size,old)){setLastError(ErrorNotEnoughMemory);return nullptr;}
+    if(size<=old&&(flags&HeapReallocInPlaceOnly)){
+        if(pool)pool->used-=old-size;
+        write<uint64_t>(blockHeader(block),size);
+        return block;
+    }
     if(flags&HeapReallocInPlaceOnly){setLastError(ErrorNotEnoughMemory);return nullptr;}
     auto moved=allocate(size,false);if(!moved)return nullptr;
     std::memcpy(moved,block,size<old?size:old);
     if(size>old&&(flags&HeapZeroMemory))std::memset(static_cast<uint8_t*>(moved)+old,0,size-old);
+    if(pool) {
+        pool->blocks.erase(block);
+        pool->blocks.insert(moved);
+        pool->used=pool->used-old+size;
+    }
     azimuth::heapFree(blockHeader(block));
     return moved;
 }
@@ -645,6 +816,17 @@ extern "C" uint16_t* win_lstrcpyW(uint16_t* dest,const uint16_t* source) {
     std::memcpy(dest,source,(length(source)+1)*sizeof(uint16_t));
     return dest;
 }
+extern "C" uint16_t* win_lstrcpynW(uint16_t* dest,const uint16_t* source,int32_t count) {
+    if(!dest||!source||count<0)return nullptr;
+    if(!count)return dest;
+    int32_t copied=0;
+    while(copied<count-1&&source[copied]) {
+        dest[copied]=source[copied];
+        ++copied;
+    }
+    dest[copied]=0;
+    return dest;
+}
 extern "C" int32_t win_lstrcmpW(const uint16_t* a,const uint16_t* b) {
     return win_CompareStringOrdinal(a,-1,b,-1,0)-2;
 }
@@ -698,6 +880,12 @@ using azimuth::moduleExport;using azimuth::moduleWindowsPath;
 // A DLL loaded from a file comes first: the host d3d12 library serves only
 // the engine's bound imports, vkd3d-proton's d3d12.dll everything else.
 static void* moduleHandle(const std::string& name) {
+    // The FH2 bridge checks whether the application-local proxy is loaded.
+    // A host export table is not a mapped copy of that DLL.
+    if(baseName(name)=="d3dcompiler_47"&&findModule("fh2modplatform")) {
+        if(lower(name).rfind("c:\\windows\\system32\\",0)==0)return findLibrary(name);
+        return reinterpret_cast<void*>(findModule(name));
+    }
     if(auto base=findModule(name))return reinterpret_cast<void*>(base);
     if(auto library=findLibrary(name))return library;
     return nullptr;
@@ -817,6 +1005,10 @@ extern "C" int32_t win_SetDefaultDllDirectories(uint32_t flags) {
 }
 static void* loadLibrary(const std::string& text,const char* function) {
     if(auto base=loadModule(text))return reinterpret_cast<void*>(base);
+    if(text=="E:\\PC\\FH2\\d3dcompiler_47.dll"&&findModule("fh2modplatform")) {
+        setLastError(ErrorModNotFound);
+        return nullptr;
+    }
     if(auto library=findLibrary(text))return library;
     log(std::string(function)+": "+text+" nao disponivel no host");
     setLastError(ErrorModNotFound);return nullptr;

@@ -14,9 +14,11 @@
 
 int azimuthHostMain(int, char**);
 extern "C" int azimuthGpuMain(void);
+extern "C" int sceSystemServiceLoadExec(const char* path,char* const argv[]);
 // Normally supplied by crtbegin; the payload CRT is deliberately absent here.
 extern "C" { void* __dso_handle=&__dso_handle; }
 namespace {
+FILE* titleLog=nullptr;
 int faultFd=-1;
 const char* volatile smokeStage="inicio";
 void smokeFault(int signal,siginfo_t*,void* context) {
@@ -118,10 +120,29 @@ int smoke(FILE* out) {
     for(;;)sleep(3600);
 }
 }
+// The title thread owns this log, independent of the host's worker queues.
+[[noreturn]] void quitToHome() {
+    auto record=[](const char* step,int value) {
+        std::fprintf(titleLog,"Encerramento: %s 0x%x\n",step,unsigned(value));
+        std::fflush(titleLog);
+        fsync(fileno(titleLog));
+    };
+    record("pid",getpid());
+    // LoadExec's exit target asks the system to close this title asynchronously.
+    const int result=sceSystemServiceLoadExec("exit",nullptr);
+    record("retorno de sceSystemServiceLoadExec",result);
+    if(result==0) {
+        for(int i=0;i<100;++i)usleep(100000);
+    }
+    record("necessario fechar pelo menu do PS5, codigo",result);
+    azimuth::platform::notify("Playmuth: feche o aplicativo pelo menu do PS5");
+    waitForClose();
+}
 int main() {
     mkdir("/data/azimuth-ps5",0777);
     FILE* out=std::fopen("/data/azimuth-ps5/title.txt","w");
     if(!out)waitForClose();
+    titleLog=out;
     // Without a title-mode file the title runs the game (1.52: the public
     // release must work as installed); smoke, gpu and d3d12 stay for diagnosis.
     char mode[32]="host";

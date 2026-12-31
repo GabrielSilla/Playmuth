@@ -37,6 +37,8 @@ struct StopInfo {
     bool stopped=false;std::string reason;
     bool missingImport=false;uint32_t slot=0;uint64_t returnAddress=0;
     std::vector<uint64_t> trace;uint32_t threadId=0;
+    enum class Action {Diagnostic,Launcher,Home};
+    Action action=Action::Diagnostic;
 };
 // Records the stop (if first) and ends the calling engine thread.
 [[noreturn]] void stopRun(StopInfo info);
@@ -65,7 +67,7 @@ void setFiberStackTop(uintptr_t top);
 // The calling engine thread's last host calls (oldest first), for what led to a stop.
 std::string recentHostCalls(unsigned count=32);
 // The same for every engine thread that has called the host: "thread N: calls" lines.
-std::string recentHostCallsAllThreads(unsigned count=24);
+std::string recentHostCallsAllThreads(unsigned count=24,bool changedOnly=false);
 // The engine threads that called the host most since the last call (title
 // 1.16, the game ran in slow motion): "thread N: calls/s (last call)", busiest first.
 std::string busiestThreads(double seconds,unsigned count=8);

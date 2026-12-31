@@ -15,6 +15,7 @@ struct VulkanMemoryStats {
     uint64_t liveBytes=0,liveCount=0,peakBytes=0,largestLive=0,failures=0,lastFailedSize=0;
     uint64_t typeBytes[32]{};
     uint64_t allocatedSince=0,freedSince=0;   // since the last stats call
+    uint64_t outOfMemory=0,retries=0,recovered=0,releasedBytes=0,maxRecoveryUs=0;
 };
 VulkanMemoryStats vulkanMemoryStats();
 }

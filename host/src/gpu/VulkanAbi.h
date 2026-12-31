@@ -24,6 +24,9 @@ void hostVulkanError(const char* command,int32_t result);
 void hostVulkanMemoryAllocated(uint64_t memory,uint64_t size,uint32_t type);
 void hostVulkanMemoryFreed(uint64_t memory);
 void hostVulkanMemoryFailed(uint64_t size,uint32_t type,int32_t result);
+typedef struct {uint64_t startUs,largestBefore,released;} VulkanRecovery;
+void hostVulkanReleaseCache(uint64_t requested,VulkanRecovery* recovery);
+void hostVulkanReportRecovery(const VulkanRecovery* recovery,uint64_t requested,uint32_t type,int32_t result);
 // vkCreateInstance without the extensions the host provides itself.
 int32_t hostVulkanCreateInstance(const void* info,void* instance);
 // VK_KHR_win32_surface: a surface for a window of the host.

@@ -133,6 +133,12 @@ struct Client:Object {
 std::mutex streamsLock;
 std::vector<Client*> streams;
 std::once_flag outputStarted;
+// Sample only event-driven WASAPI streams, excluding idle host XAudio2 voices.
+struct AudioWindow {
+    uint64_t grains=0,shortGrains=0,missingFrames=0;
+    int64_t longestGapUs=0;
+};
+AudioWindow audioWindow; // protected by streamsLock
 
 Object* object(void* self){return static_cast<Object*>(self);}
 Client* client(void* self){return static_cast<Client*>(self);}
@@ -195,12 +201,35 @@ void take(Client* c,float* frame) {
     for(uint32_t n=0;n<c->format.channels&&n<c->channelVolume.size();++n)frame[n]*=c->channelVolume[n];
     c->readAt=(c->readAt+1)%c->bufferFrames;--c->queued;
 }
+// At the device rate, phase is always integral. Preserve the resampler's
+// one-frame delay and clock, including silence when a producer falls behind.
+void mixStereoFloat(Client* c,float* mix,uint32_t frames,float gain) {
+    const auto available=std::min(c->queued,frames);
+    float left=c->next[0],right=c->next[1];
+    for(uint32_t i=0;i<frames;++i) {
+        mix[2*i]+=left*gain;
+        mix[2*i+1]+=right*gain;
+        if(i>=available){left=right=0;continue;}
+        float pair[2];
+        std::memcpy(pair,c->ring.data()+size_t(c->readAt)*sizeof pair,sizeof pair);
+        left=pair[0]*c->channelVolume[0];
+        right=pair[1]*c->channelVolume[1];
+        if(++c->readAt==c->bufferFrames)c->readAt=0;
+    }
+    c->next[0]=left;c->next[1]=right;
+    c->queued-=available;
+    c->played+=frames;
+}
 // Adds `frames` frames of the stream to `mix` (stereo), resampled to OutRate
 // (linear) and folded to two channels.
 void mixInto(Client* c,float* mix,uint32_t frames) {
     double step=double(c->format.rate)/OutRate;
     float gain=c->muted?0.0f:c->volume;
     uint32_t channels=c->format.channels;
+    if(channels==2&&c->format.rate==OutRate&&c->format.isFloat&&c->format.block==8&&c->phase==1) {
+        mixStereoFloat(c,mix,frames,gain);
+        return;
+    }
     for(uint32_t i=0;i<frames;++i) {
         while(c->phase>=1){std::memcpy(c->previous,c->next,sizeof c->next);take(c,c->next);c->phase-=1;}
         float f[8];
@@ -243,13 +272,25 @@ void outputLoop() {
     float mix[2*Grain];int16_t samples[2*Grain] __attribute__((aligned(64)));
     std::vector<void*> events;
     auto due=std::chrono::steady_clock::now();
+    auto previous=due;
     unsigned failures=0;
     for(;;) {
         std::fill(mix,mix+2*Grain,0.0f);events.clear();
         {
             std::lock_guard<std::mutex> guard(streamsLock);
+            auto now=std::chrono::steady_clock::now();
+            const int64_t gap=std::chrono::duration_cast<std::chrono::microseconds>(now-previous).count();
+            previous=now;
             for(auto c:streams) {
                 if(!c->started)continue;
+                if(c->eventDriven&&c->format.rate==OutRate) {
+                    ++audioWindow.grains;
+                    audioWindow.longestGapUs=std::max(audioWindow.longestGapUs,gap);
+                    if(c->queued<Grain) {
+                        ++audioWindow.shortGrains;
+                        audioWindow.missingFrames+=Grain-c->queued;
+                    }
+                }
                 mixInto(c,mix,Grain);
                 if(c->event)events.push_back(c->event);
             }
@@ -264,6 +305,19 @@ void outputLoop() {
         else std::this_thread::sleep_until(due);
     }
 }
+}
+
+std::string azimuth::win32::audioTimingReport() {
+    AudioWindow window;
+    {
+        std::unique_lock<std::mutex> guard(streamsLock,std::try_to_lock);
+        if(!guard.owns_lock())return "WASAPI: mistura ocupada";
+        window=audioWindow;
+        audioWindow={};
+    }
+    return "WASAPI 48 kHz: "+std::to_string(window.grains)+" blocos, "+
+           std::to_string(window.shortGrains)+" incompletos, "+std::to_string(window.missingFrames)+
+           " quadros ausentes, maior intervalo de saida "+std::to_string(window.longestGapUs)+" us";
 }
 
 // A stream the host itself feeds (XAudio2.cpp): 32-bit float frames of
@@ -416,8 +470,11 @@ int32_t audio_Initialize(void* self,uint32_t share,uint32_t flags,int64_t durati
     if(!readFormat(format,f)){reportOnce("WASAPI: Initialize com formato nao suportado");return UnsupportedFormat;}
     std::lock_guard<std::mutex> guard(streamsLock);
     if(c->initialized)return AlreadyInitialized;
-    // The buffer: what was asked, at least two device periods.
-    if(duration<2*Period)duration=2*Period;
+    // Allow one extra period for late producer wakeups on shared native
+    // stereo streams. Keep the device cadence and requested larger buffers.
+    const bool nativeEventStereo = !share && (flags & EventCallback) &&
+        f.rate == OutRate && f.channels == 2 && f.isFloat;
+    duration = std::max(duration, (nativeEventStereo ? 3 : 2) * Period);
     c->format=f;c->bufferFrames=uint32_t((uint64_t(duration)*f.rate+9999999)/10000000);
     c->ring.assign(size_t(c->bufferFrames)*f.block,0);c->staging.assign(c->ring.size(),0);
     c->channelVolume.assign(f.channels,1.0f);

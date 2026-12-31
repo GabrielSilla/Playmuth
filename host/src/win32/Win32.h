@@ -25,6 +25,7 @@ struct Process {
 };
 // Set once by the host before the engine runs.
 void configure(const Process& process);
+void mountFh2ModFolder();
 const Process& process();
 // The console's storage roots under prefix ("" on the console), each with its
 // fixed letter; whether one is there now; the one with a letter; a report.
@@ -43,11 +44,14 @@ void setLastError(uint32_t error);
 int64_t fastMonotonicNs();
 std::string writeWatchReport();
 std::string memoryProtectionReport();
+bool retryImageFetch(uint64_t address,uint32_t& lastRetry) noexcept;
 std::string watchProtectionReport();
 std::string watchedIoReport();
+std::string readCacheReport();
 std::string watchStageReport();
 std::string bulkWriteReport();
 std::string repeatedAudioReport();
+std::string audioTimingReport();
 std::string handleContentionReport();
 std::string directReleaseReport();
 // Direct memory behind committed VirtualAlloc blocks, code blocks in flexible

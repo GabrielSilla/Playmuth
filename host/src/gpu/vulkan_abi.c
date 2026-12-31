@@ -33,7 +33,14 @@
 // share their driver slots.
 static __attribute__((ms_abi)) VkResult ms_countedAllocateMemory(VkDevice device,const VkMemoryAllocateInfo* info,
                                                                  const VkAllocationCallbacks* allocator,VkDeviceMemory* memory) {
-    VkResult result=driver_vkAllocateMemory(device,info,hostVulkanAllocator(allocator),memory);
+    const VkAllocationCallbacks* callbacks=hostVulkanAllocator(allocator);
+    VkResult result=driver_vkAllocateMemory(device,info,callbacks,memory);
+    if(result==VK_ERROR_OUT_OF_DEVICE_MEMORY && info) {
+        VulkanRecovery recovery;
+        hostVulkanReleaseCache(info->allocationSize,&recovery);
+        if(recovery.released)result=driver_vkAllocateMemory(device,info,callbacks,memory);
+        hostVulkanReportRecovery(&recovery,info->allocationSize,info->memoryTypeIndex,result);
+    }
     if(result>=0&&info&&memory)hostVulkanMemoryAllocated((uint64_t)(uintptr_t)*memory,info->allocationSize,info->memoryTypeIndex);
     else if(result<0) {
         hostVulkanError("vkAllocateMemory",(int32_t)result);
