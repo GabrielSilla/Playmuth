@@ -70,6 +70,25 @@ int main() {
     auto mapping=win_CreateFileMappingW(handles[200],nullptr,2,0,0,nullptr);
     auto view=mapping?static_cast<uint32_t*>(win_MapViewOfFile(mapping,4,0,0,0)):nullptr;
     check(view&&view[0]==200&&view[2]==200*13,"mapeamento lê pelo cache");
+    // Event-only asynchronous reads, including a request crossing EOF.
+    {
+        auto file=win_CreateFileW(w(guest(7)),0x80000000,1,nullptr,3,0x40000000,nullptr);
+        auto event=win_CreateEventW(nullptr,1,0,nullptr);
+        uint64_t request[4]={0,0,12,reinterpret_cast<uint64_t>(event)};
+        uint32_t values[2]={},bytes=0;
+        bool pending=!win_ReadFile(file,values,sizeof values,nullptr,request)&&win_GetLastError()==997;
+        check(pending&&win_WaitForSingleObject(event,0)==0&&
+              win_GetOverlappedResultEx(file,request,&bytes,0,0)&&bytes==4&&values[0]==0xabcd,
+              "leitura assincrona parcial: evento e numero de bytes");
+        win_ResetEvent(event);
+        request[2]=0;
+        pending=!win_ReadFile(file,values,sizeof values,nullptr,request)&&win_GetLastError()==997;
+        check(pending&&win_WaitForSingleObject(event,0)==0&&
+              win_GetOverlappedResultEx(file,request,&bytes,0,0)&&bytes==8&&values[1]==49,
+              "leitura assincrona completa com evento");
+        win_CloseHandle(event);
+        win_CloseHandle(file);
+    }
     // An I/O completion port (title 1.16): a read on a bound handle answers
     // ERROR_IO_PENDING and its completion arrives on the port with the key.
     {

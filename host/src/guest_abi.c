@@ -248,6 +248,8 @@ __attribute__((naked)) void guestRestoreContext(void) {
 #define EXPORT(dll,name,ret,params,args) {#dll,#name,(const void*)&ms_##name},
 const GuestExport guestExports[]={
 #include "win32/exports.inc"
+    // x64 scalar operator delete(void*) used by XG. Same ABI and heap as CRT free.
+    {"msvcrt","??3@YAXPEAX@Z",(const void*)&ms_free},
     {"KERNEL32","RtlCaptureContext",(const void*)&captureContext},
     {"KERNEL32","RaiseException",(const void*)&raiseException},
     {"KERNEL32","RtlUnwindEx",(const void*)&unwindEx},
