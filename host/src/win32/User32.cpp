@@ -83,8 +83,9 @@ uint32_t tick(){return uint32_t(win_GetTickCount64());}
 int64_t makeLong(int32_t a,int32_t b){return int64_t(uint32_t(uint16_t(a))|(uint32_t(uint16_t(b))<<16));}
 
 struct Windows {
-    struct Class {void* proc;void* instance;uint32_t style;uint16_t atom;};
-    struct Window {uint32_t thread;void* proc;uint16_t atom;void* instance;int64_t style,exStyle,userData,id;Rect rect;bool destroying;};
+    struct Class {void* proc;void* instance;uint32_t style;uint16_t atom;std::u16string name;};
+    struct Window {uint32_t thread;void* proc;uint16_t atom;void* instance;int64_t style,exStyle,userData,id;Rect rect;bool destroying;
+                   std::u16string className,title;};
     struct Timer {void* window;uint64_t id;uint32_t thread;uint32_t elapse;uint64_t due;void* proc;};
     struct Queue {std::deque<Msg> sent,posted;void* signal=nullptr;};
     std::mutex mutex;
@@ -128,6 +129,11 @@ struct Windows {
         return found!=windows.end()&&!(found->second.style&WsDisabled);
     }
     void* snapshot(void* const& field){std::lock_guard<std::mutex> lock(mutex);return field;}
+    void* onCallingThread(void* const& field) {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto found=windows.find(field);
+        return found!=windows.end()&&found->second.thread==self()?field:nullptr;
+    }
 
     int64_t send(void* window,uint32_t message,uint64_t w,int64_t l) {
         uint32_t thread=0;auto proc=procFor(window,&thread);
@@ -305,7 +311,7 @@ extern "C" uint16_t win_RegisterClassExW(const void* argument) {
     auto& w=W();std::lock_guard<std::mutex> lock(w.mutex);
     auto name=key(wc->className);
     if(w.classes.count(name)){setLastError(ErrorClassAlreadyExists);return 0;}
-    auto atom=w.nextAtom++;w.classes[name]={wc->proc,wc->instance,wc->style,atom};
+    auto atom=w.nextAtom++;w.classes[name]={wc->proc,wc->instance,wc->style,atom,fromGuest(wc->className)};
     log("Classe de janela registrada: "+text(wc->className));
     return atom;
 }
@@ -324,7 +330,8 @@ extern "C" void* win_CreateWindowExW(uint32_t exStyle,const uint16_t* className,
         if(width==int32_t(0x80000000)){width=DisplayWidth;height=DisplayHeight;}
         rect={x,y,x+width,y+height};
         handle=reinterpret_cast<void*>(w.nextWindow);w.nextWindow+=2;
-        w.windows[handle]={self(),cls->proc,cls->atom,instance,int64_t(style&~WsVisible),int64_t(exStyle),0,0,rect,false};
+        w.windows[handle]={self(),cls->proc,cls->atom,instance,int64_t(style&~WsVisible),int64_t(exStyle),0,0,rect,false,
+                           cls->name,windowName?fromGuest(windowName):std::u16string()};
         w.queue(self());
     }
     log("Janela do motor criada: "+hex(reinterpret_cast<uintptr_t>(handle))+" \""+text(windowName)+"\" "+
@@ -490,6 +497,39 @@ extern "C" int32_t win_KillTimer(void* window,uint64_t id) {
 extern "C" int32_t win_ShowWindow(void* window,int32_t command){return W().show(window,command);}
 extern "C" int32_t win_SetForegroundWindow(void* window){return W().activate(window);}
 extern "C" void* win_GetForegroundWindow(void){return W().snapshot(W().active);}
+extern "C" void* win_GetActiveWindow(void){return W().onCallingThread(W().active);}
+extern "C" void* win_GetFocus(void){return W().onCallingThread(W().focused);}
+extern "C" int64_t win_CallWindowProcW(void* proc,void* window,uint32_t message,uint64_t w,int64_t l) {
+    if(!proc){setLastError(ErrorInvalidParameter);return 0;}
+    return guestCallWindowProc(proc,window,message,w,l);
+}
+extern "C" int32_t win_EnumWindows(void* callback,int64_t argument) {
+    if(!callback){setLastError(ErrorInvalidParameter);return 0;}
+    auto& w=W();std::vector<void*> windows;
+    {
+        std::lock_guard<std::mutex> lock(w.mutex);
+        for(auto const& entry:w.windows)windows.push_back(entry.first);
+    }
+    for(auto window:windows)
+        if(w.exists(window)&&!uint32_t(guestCall8(callback,uint64_t(window),uint64_t(argument),0,0,0,0,0,0)))return 0;
+    return 1;
+}
+static int32_t copyWindowName(void* window,uint16_t* buffer,int32_t capacity,bool className) {
+    if(!buffer||capacity<=0){setLastError(ErrorInvalidParameter);return 0;}
+    auto& windows=W();std::lock_guard<std::mutex> lock(windows.mutex);
+    auto found=windows.windows.find(window);
+    if(found==windows.windows.end()){buffer[0]=0;setLastError(ErrorInvalidWindowHandle);return 0;}
+    auto const& name=className?found->second.className:found->second.title;
+    auto copied=std::min(name.size(),size_t(capacity-1));
+    std::memcpy(buffer,name.data(),copied*sizeof(uint16_t));buffer[copied]=0;
+    return int32_t(copied);
+}
+extern "C" int32_t win_GetClassNameW(void* window,uint16_t* buffer,int32_t capacity) {
+    return copyWindowName(window,buffer,capacity,true);
+}
+extern "C" int32_t win_GetWindowTextW(void* window,uint16_t* buffer,int32_t capacity) {
+    return copyWindowName(window,buffer,capacity,false);
+}
 extern "C" void* win_SetFocus(void* window){return W().focus(window);}
 extern "C" int32_t win_EnableWindow(void* window,int32_t enable) {
     auto& w=W();

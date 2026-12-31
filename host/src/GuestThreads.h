@@ -9,7 +9,12 @@
 // runAsGuest (TEB through gs, the static TLS template, the TLS callbacks), and
 // the run's first stop ends every engine thread back in its host frame.
 namespace azimuth {
-struct GuestSetup {Image* image=nullptr;ProcessBlock* process=nullptr;std::vector<void*> tlsCallbacks;};
+struct GuestSetup {
+    Image* image=nullptr;
+    ProcessBlock* process=nullptr;
+    std::vector<void*> tlsCallbacks;
+    uint64_t extraOptions=0;
+};
 void setupGuest(const GuestSetup& setup);
 uint32_t newThreadId();
 

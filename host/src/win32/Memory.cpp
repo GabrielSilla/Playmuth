@@ -755,6 +755,7 @@ static uint32_t windowsProtection(unsigned rights) {
     return rights&PROT_READ?PageReadOnly:PageNoAccess;
 }
 static int32_t imageProtect(uint64_t base,uint64_t from,uint64_t to,uint32_t protect,uint32_t* oldProtect) {
+    const bool extraOptions=base==process().imageBase&&azimuth::findModule("winmm");
     std::lock_guard<std::mutex> guard(imageProtectionLock);
     auto known=imageProtections.find(from);
     *oldProtect=known!=imageProtections.end()?known->second:windowsProtection(imageRights(base,from,from+Page));
@@ -762,6 +763,17 @@ static int32_t imageProtect(uint64_t base,uint64_t from,uint64_t to,uint32_t pro
     for(auto at=down(from-base,block)+base;at<to;at+=block) {
         unsigned mapped=imageRights(base,at,at+block);
         unsigned rights=mapped|unsigned(hostProtection(protect));
+        // Extra Options writes to Azimuth before the game starts and restores
+        // the old protection before returning. Suspend execute permission for
+        // the whole host block until all its guest pages have been restored.
+        if(extraOptions&&mapped==(PROT_READ|PROT_EXEC)) {
+            for(auto page=at;page<at+block;page+=Page) {
+                auto previous=imageProtections.find(page);
+                bool writing=page>=from&&page<to?protect==PageExecuteReadWrite:
+                    previous!=imageProtections.end()&&previous->second==PageExecuteReadWrite;
+                if(writing){rights=PROT_READ|PROT_WRITE;break;}
+            }
+        }
         if((rights&(PROT_WRITE|PROT_EXEC))==(PROT_WRITE|PROT_EXEC)&&(mapped&(PROT_WRITE|PROT_EXEC))!=(PROT_WRITE|PROT_EXEC))
             unsupported("VirtualProtect deixaria a imagem gravavel e executavel em "+hex(at));
         if(mprotect(reinterpret_cast<void*>(at),block,int(rights))){setLastError(errorFromErrno(errno));return 0;}

@@ -1027,6 +1027,21 @@ extern "C" int32_t win_strncpy_s(char* to,uint64_t size,const char* from,uint64_
 }
 extern "C" int32_t win_wcscpy_s(uint16_t* to,uint64_t size,const uint16_t* from){return copySecure(to,size,from,Unlimited,false);}
 extern "C" int32_t win_wcscat_s(uint16_t* to,uint64_t size,const uint16_t* from){return copySecure(to,size,from,Unlimited,true);}
+extern "C" const uint16_t* win_wcschr(const uint16_t* text,uint16_t c) {
+    while(*text&&*text!=c)++text;
+    return *text==c?text:nullptr;
+}
+extern "C" int32_t win_wcscmp(const uint16_t* a,const uint16_t* b) {
+    while(*a&&*a==*b){++a;++b;}
+    return int32_t(*a)-int32_t(*b);
+}
+extern "C" uint16_t* win_wcsncpy(uint16_t* to,const uint16_t* from,uint64_t count) {
+    for(uint64_t i=0;i<count;++i) {
+        to[i]=*from;
+        if(*from)++from;
+    }
+    return to;
+}
 extern "C" int32_t win_wcsncpy_s(uint16_t* to,uint64_t size,const uint16_t* from,uint64_t count) {
     if(!count&&to&&size){to[0]=0;return 0;}
     return copySecure(to,size,from,count,false);
@@ -1246,6 +1261,21 @@ extern "C" void win__unlock_file(void* file){if(file&&!logStream(file))funlockfi
 // sprintf_s: the whole text, or an empty buffer and -1.
 extern "C" int32_t win___stdio_common_vsprintf_s(uint64_t,char* buffer,uint64_t count,const char* text,void*,const void* arguments) {
     return win_vsprintf_s(buffer,count,text,arguments);
+}
+// Legacy MSVCRT can fill the entire buffer without a trailing NUL.
+template<class Char,class String>
+static int32_t legacyOutput(Char* buffer,uint64_t count,const String& out) {
+    if(!buffer)return int32_t(out.size());
+    auto copied=std::min<size_t>(count,out.size());
+    std::memcpy(buffer,out.data(),copied*sizeof(Char));
+    if(copied<count)buffer[copied]=0;
+    return copied<out.size()?-1:int32_t(copied);
+}
+extern "C" int32_t win__vsnprintf(char* buffer,uint64_t count,const char* text,const void* arguments) {
+    return legacyOutput(buffer,count,format(text,static_cast<const uint64_t*>(arguments)));
+}
+extern "C" int32_t win__vsnwprintf(uint16_t* buffer,uint64_t count,const uint16_t* text,const void* arguments) {
+    return legacyOutput(buffer,count,wideOutput(text,LegacyWideSpecifiers,arguments));
 }
 extern "C" int32_t win___stdio_common_vsnprintf_s(uint64_t,char* buffer,uint64_t count,uint64_t maxCount,const char* text,void*,const void* arguments) {
     if(!buffer||!count||!text){if(buffer&&count)buffer[0]=0;return -1;}

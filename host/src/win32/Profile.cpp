@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <cstdlib>
 #include <fcntl.h>
 #include <mutex>
 #include <sys/stat.h>
@@ -131,6 +132,9 @@ std::string profilePath(const uint16_t* name) {
 }
 }
 
+extern "C" uint32_t win_GetPrivateProfileSectionNamesW(uint16_t* output,uint32_t count,const uint16_t* file) {
+    return win_GetPrivateProfileStringW(nullptr,nullptr,nullptr,output,count,file);
+}
 extern "C" uint32_t win_GetPrivateProfileStringW(const uint16_t* section,const uint16_t* key,const uint16_t* fallback,uint16_t* output,uint32_t count,
                                                  const uint16_t* fileName) {
     if(!count)return 0;
@@ -159,6 +163,14 @@ extern "C" uint32_t win_GetPrivateProfileStringW(const uint16_t* section,const u
         n=copyString(value,output,count);
     }
     setLastError(error);return n;
+}
+extern "C" uint32_t win_GetPrivateProfileIntW(const uint16_t* section,const uint16_t* key,int32_t fallback,const uint16_t* file) {
+    uint16_t text[64];
+    if(!section||!key||!win_GetPrivateProfileStringW(section,key,nullptr,text,64,file))return uint32_t(fallback);
+    auto value=utf8(text,length(text));
+    auto start=value.find_first_not_of("+-");
+    bool hex=start!=std::string::npos&&(value.compare(start,2,"0x")==0||value.compare(start,2,"0X")==0);
+    return uint32_t(std::strtoul(value.c_str(),nullptr,hex?16:10));
 }
 extern "C" int32_t win_WritePrivateProfileStringW(const uint16_t* section,const uint16_t* key,const uint16_t* value,const uint16_t* fileName) {
     // No registry cache exists here. A cache-flush request has nothing to flush.

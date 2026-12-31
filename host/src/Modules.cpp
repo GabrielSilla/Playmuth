@@ -83,7 +83,8 @@ std::string baseName(std::string name) {
 // The host library name an import refers to, as listed in exports.inc.
 std::string hostLibrary(std::string name) {
     name=baseName(name);
-    if(name.rfind("api-ms-win-core-",0)==0)name="kernel32";
+    if(name.rfind("api-ms-win-core-winrt-",0)==0)name="combase";
+    else if(name.rfind("api-ms-win-core-",0)==0)name="kernel32";
     if(name.rfind("api-ms-win-crt-",0)==0)name="msvcrt";   // the Universal CRT (FFmpeg's DLLs)
     if(name=="ucrtbase")name="msvcrt";   // and its own DLL (Forza Horizon 3)
     for(auto& c:name)if(c=='-')c='_';
@@ -241,17 +242,20 @@ void* buildImportStubs(uint32_t firstSlot,size_t count) {
 // The loader lock covers the module list and mapping, never the module's own
 // code: a DLL's TLS callbacks and DllMain run without it, because a diagnostic
 // stop inside them unwinds the thread with longjmp and would leave it held.
-uint64_t loadModule(const std::string& wanted) {
-    auto name=baseName(wanted);
+static uint64_t initializeModule(Module& m);
+static uint64_t mapModule(const std::string& name,const std::string& adapterPath,const char* expectedHash=nullptr) {
     Module* loaded=nullptr;
     {
         std::lock_guard<std::recursive_mutex> guard(loaderLock);
         if(auto m=byName(name))return m->initialized?m->image->base():0;
-        if(!loadable(name))return 0;
-        std::string path;struct stat st;
-        for(auto const& directory:searchDirectories()) {
-            auto candidate=directory+"/"+name+".dll";
-            if(stat(candidate.c_str(),&st)==0){path=candidate;break;}
+        if(adapterPath.empty()&&!loadable(name))return 0;
+        std::string path=adapterPath;
+        struct stat st;
+        if(path.empty()) {
+            for(auto const& directory:searchDirectories()) {
+                auto candidate=directory+"/"+name+".dll";
+                if(stat(candidate.c_str(),&st)==0){path=candidate;break;}
+            }
         }
         if(path.empty()){log("Modulo "+name+".dll nao encontrado nas pastas de DLL do host");return 0;}
         auto module=std::make_unique<Module>();
@@ -262,8 +266,21 @@ uint64_t loadModule(const std::string& wanted) {
             if(stat(path.c_str(),&info)==0)log("Lendo "+path+" ("+std::to_string(uint64_t(info.st_size))+" bytes)");
             auto bytes=readFile(path);
             if(bytes.empty())throw std::runtime_error("arquivo vazio ou ilegivel");
-            log("Carregando "+name+".dll: "+path+" ("+std::to_string(bytes.size())+" bytes, SHA-256 "+sha256Hex(bytes)+")");
+            auto digest=sha256Hex(bytes);
+            log("Carregando "+name+".dll: "+path+" ("+std::to_string(bytes.size())+" bytes, SHA-256 "+digest+")");
+            if(!adapterPath.empty()&&(!expectedHash||digest!=expectedHash))
+                throw std::runtime_error("Extra Options: versao de DLL desconhecida");
             m.parsed=std::make_unique<PeImage>(std::move(bytes));
+            // Optional plugins use host APIs only. Reject incomplete bindings
+            // before allocating permanent import stubs or consuming TLS slots.
+            if(expectedHash&&name!="winmm") {
+                std::string missing;
+                for(const auto& item:m.parsed->imports) {
+                    if(!item.byOrdinal&&hostExport(hostLibrary(item.library),item.symbol.c_str()))continue;
+                    missing+=" "+item.library+"!"+(item.byOrdinal?"#"+std::to_string(item.ordinal):item.symbol);
+                }
+                if(!missing.empty())throw std::runtime_error("imports indisponiveis:"+missing);
+            }
             m.firstSlot=nextSlot;nextSlot+=uint32_t(m.parsed->imports.size());
             auto stubs=static_cast<uint8_t*>(buildImportStubs(m.firstSlot,m.parsed->imports.size()));
             if(m.parsed->directories[9].size)m.tlsIndex=nextTlsIndex++;
@@ -323,8 +340,11 @@ uint64_t loadModule(const std::string& wanted) {
         }
         loaded=&m;
     }
-    // TLS callbacks and DllMain, on the loading thread.
-    auto& m=*loaded;
+    if(name=="winmm")return loaded->image->base();
+    return initializeModule(*loaded);
+}
+static uint64_t initializeModule(Module& m) {
+    const auto& name=m.name;
     for(auto callback:m.tlsCallbacks)guestCallTlsCallback(callback,m.image->base(),DllProcessAttach);
     if(m.parsed->entryPoint&&!guestCallDllMain(m.image->entryAddress(),m.image->base(),DllProcessAttach,nullptr)) {
         log(name+".dll: DllMain(DLL_PROCESS_ATTACH) retornou FALSE");
@@ -334,6 +354,66 @@ uint64_t loadModule(const std::string& wanted) {
     m.initialized=true;
     log(name+".dll inicializado (callbacks TLS e DllMain)");
     return m.image->base();
+}
+uint64_t mapExtraOptions(const std::string& engineDirectory) {
+    auto path=engineDirectory+"/winmm.dll";
+    struct stat info;
+    if(stat(path.c_str(),&info)!=0||!S_ISREG(info.st_mode))return 0;
+    if(info.st_size!=1020416) {
+        log("Extra Options: tamanho de winmm.dll diferente da versao 0.6.1");
+        return 0;
+    }
+    return mapModule("winmm",path,"97c3eec397b355431c61f7e9cdbe603d13db4290bb69c86c55e3806519811508");
+}
+bool attachExtraOptions(uint64_t base) {
+    Module* module;
+    {
+        std::lock_guard<std::recursive_mutex> guard(loaderLock);
+        module=containing(base);
+    }
+    return module&&initializeModule(*module)!=0;
+}
+uint64_t loadModule(const std::string& wanted) {
+    auto name=baseName(wanted);
+    // The adapter itself requests the system WinMM to forward timer calls.
+    if(name=="winmm"&&wanted.find_first_of("\\/")!=std::string::npos)return 0;
+    // NoPause hooks desktop focus and controller APIs and crashes FH3 on PS5.
+    if(name=="nopause") {
+        log("Extra Options: NoPause desativado (incompativel com PS5)");
+        return 0;
+    }
+    // Even local playback needs Windows imports unavailable on Playmuth.
+    if(name=="groovemusicradio") {
+        log("Extra Options: GrooveMusicRadio desativado (reproducao local indisponivel)");
+        return 0;
+    }
+    // Extra Options 0.6.1 requests its plugins by absolute guest path.
+    // Restrict loading to the bundled binaries in the runtime's mods folder.
+    struct Plugin {const char* name;const char16_t* root;size_t size;const char* digest;};
+    static constexpr Plugin plugins[]={
+        {"eo_garageenginerev",u"E:\\PC\\FH2\\mods\\Forza Horizon 2\\",13824,
+         "ba6b6df6446c1c0d9f6045759b57e215ba00fe26b9d40e075907dffd56e98031"},
+        {"eo_weathercontrol",u"E:\\PC\\FH2\\mods\\Forza Horizon 2\\",40448,
+         "5399ac6225c5a038af6bef96fa9f3224505c68f6acf91fbef4edba19d349b4c9"}
+    };
+    for(const auto& plugin:plugins) {
+        if(name!=plugin.name)continue;
+        if(!findModule("winmm"))return 0;
+        auto full=win32::utf16(wanted);
+        if(full.find(plugin.root)!=0||full.find(u"..")!=full.npos||full.find(u'/')!=full.npos)return 0;
+        auto path=win32::hostPath(full);
+        struct stat info;
+        if(path.empty()||stat(path.c_str(),&info)||!S_ISREG(info.st_mode)) {
+            log("Extra Options: plugin nao encontrado: "+wanted);
+            return 0;
+        }
+        if(uint64_t(info.st_size)!=plugin.size) {
+            log("Extra Options: tamanho inesperado de "+wanted+": "+std::to_string(info.st_size));
+            return 0;
+        }
+        return mapModule(name,path,plugin.digest);
+    }
+    return mapModule(name,{});
 }
 uint64_t moduleContaining(uint64_t address) {
     std::lock_guard<std::recursive_mutex> guard(loaderLock);
