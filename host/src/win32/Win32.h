@@ -12,6 +12,8 @@
 namespace azimuth::win32 {
 // A Windows path prefix (no trailing backslash) served by a host directory.
 struct Mount {std::u16string guest;std::string host;};
+// A storage root served as a drive letter (Storage.cpp).
+struct Drive {char16_t letter;std::string host;std::string label;bool removable;};
 struct Process {
     uint64_t imageBase=0;
     uint32_t imageSize=0;
@@ -19,10 +21,19 @@ struct Process {
     std::string commandLine;     // UTF-8
     std::vector<Mount> mounts;   // most specific first
     std::u16string currentDirectory;
+    std::vector<Drive> drives;   // also in mounts
 };
 // Set once by the host before the engine runs.
 void configure(const Process& process);
 const Process& process();
+// The console's storage roots under prefix ("" on the console), each with its
+// fixed letter; whether one is there now; the one with a letter; a report.
+std::vector<Drive> storageDrives(const std::string& prefix);
+bool driveReady(const Drive& drive);
+const Drive* driveOf(char16_t letter);
+std::string storageReport(const std::vector<Drive>& drives,const std::string& mnt);
+// A folder's names, by getdents where the title may not opendir (Files.cpp).
+bool listFolder(const std::string& folder,std::vector<std::string>& names,int& error);
 
 // The calling engine thread's TEB (gs:[0x30]).
 uint8_t* teb();
@@ -45,6 +56,10 @@ void virtualMemoryUse(uint64_t& committedDirect,uint64_t& executableFlexible,uin
 std::vector<std::string> memorySlowEvents();
 
 size_t length(const uint16_t* text);
+// A Windows path made absolute (".." and the current directory resolved), and
+// the host path it names; empty, with the last error set, outside every mount (Files.cpp).
+std::u16string fullPath(const std::u16string& path);
+std::string hostPath(const std::u16string& full);
 std::string utf8(const uint16_t* text,size_t count);
 std::u16string utf16(const std::string& text);
 

@@ -496,3 +496,13 @@ extern "C" void* win_CreateIconIndirect(const void* value){
     auto h=handle();icons[h]={bitmaps.at(info.mask),info.color?bitmaps.at(info.color):Bitmap{}};return h;
 }
 extern "C" int32_t win_DestroyIcon(void* icon){Lock lock;return icons.erase(icon)?1:0;}
+
+// The launcher's own face for what the host draws over its picture (the
+// controller's file browser): Segoe UI, else Arial; null when neither is found.
+namespace azimuth::win32 {
+std::shared_ptr<azimuth::gfx::Font> uiFont(bool bold) {
+    std::lock_guard<std::mutex> guard(mutex);
+    auto font=faceFile("segoe ui",bold);
+    return font?font:faceFile("arial",bold);
+}
+}

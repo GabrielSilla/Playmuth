@@ -37,7 +37,9 @@ flags=(-O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -DAZIMUTH_T
 "$cc" -O2 -std=gnu11 -Wall -Wextra -Werror -fPIC -target x86_64-pc-freebsd12     -c "$project/host/src/win32/dwrite_abi.c" -o "$build/obj/dwrite_abi.o"
 "$cc" -O2 -std=gnu11 -Wall -Wextra -Werror -fPIC -target x86_64-pc-freebsd12 \
     -c "$project/host/src/win32/gamepad_abi.c" -o "$build/obj/gamepad_abi.o"
-objects=("$build/obj/crt.o" "$build/obj/title.o" "$build/obj/emutls.o" "$build/obj/gpu.o" "$build/obj/guest_abi.o" "$build/obj/vulkan_abi.o" "$build/obj/dxgi_abi.o" "$build/obj/audio_abi.o" "$build/obj/wic_abi.o" "$build/obj/xaudio2_abi.o" "$build/obj/dwrite_abi.o" "$build/obj/gamepad_abi.o")
+"$cc" -O2 -std=gnu11 -Wall -Wextra -Werror -fPIC -target x86_64-pc-freebsd12 \
+    -c "$project/host/src/win32/filedialog_abi.c" -o "$build/obj/filedialog_abi.o"
+objects=("$build/obj/crt.o" "$build/obj/title.o" "$build/obj/emutls.o" "$build/obj/gpu.o" "$build/obj/guest_abi.o" "$build/obj/vulkan_abi.o" "$build/obj/dxgi_abi.o" "$build/obj/audio_abi.o" "$build/obj/wic_abi.o" "$build/obj/xaudio2_abi.o" "$build/obj/dwrite_abi.o" "$build/obj/gamepad_abi.o" "$build/obj/filedialog_abi.o")
 while IFS= read -r -d '' source; do
     name=${source#"$project/host/src/"}
     object="$build/obj/${name//\//_}.o"

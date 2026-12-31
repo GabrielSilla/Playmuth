@@ -75,7 +75,13 @@ bool sameText(const std::u16string& a,const std::u16string& b) {
     return true;
 }
 unsigned outsideReports=0;
+// The console's own file systems tell case apart; the USB drives' exFAT does not.
+bool caseSensitive(const std::string& host) {
+    auto under=[&](const char* root){size_t n=std::strlen(root);return host.compare(0,n,root)==0&&(host.size()==n||host[n]=='/');};
+    return under("/data")||under("/mnt/ext0")||under("/mnt/ext1");
 }
+}
+bool listFolder(const std::string& folder,std::vector<std::string>& names,int& error){return listDirectory(folder,names,error);}
 std::u16string fromGuest(const uint16_t* text){return text?std::u16string(reinterpret_cast<const char16_t*>(text),length(text)):std::u16string();}
 std::u16string fullPath(const std::u16string& requested) {
     std::u16string path=requested;
@@ -113,7 +119,7 @@ std::string hostPath(const std::u16string& full) {
         for(auto& c:rest)if(c==u'\\')c=u'/';
         auto host=mount.host+utf8(reinterpret_cast<const uint16_t*>(rest.data()),rest.size());
         while(host.size()>1&&host.back()=='/')host.pop_back();
-        if(mount.host.rfind("/data/",0)==0&&host.size()>mount.host.size())
+        if(caseSensitive(mount.host)&&host.size()>mount.host.size())
             host=matchCase(mount.host,host.substr(mount.host.size()+1));
         return host;
     }
@@ -510,8 +516,19 @@ extern "C" uint32_t win_GetTempPathA(uint32_t count,char* buffer) {
     if(count<=path.size()||!buffer)return uint32_t(path.size()+1);
     std::memcpy(buffer,path.c_str(),path.size()+1);return uint32_t(path.size());
 }
-extern "C" uint32_t win_GetDriveTypeW(const uint16_t*){return 3;}   // DRIVE_FIXED
-extern "C" uint32_t win_GetLogicalDrives(void){return 1u<<4;}       // E:
+// E: and the storage drives present now; a storage drive that is not is
+// DRIVE_NO_ROOT_DIR, USB DRIVE_REMOVABLE, the rest DRIVE_FIXED.
+extern "C" uint32_t win_GetDriveTypeW(const uint16_t* root) {
+    auto drive=root&&root[0]&&root[1]==u':'?driveOf(char16_t(root[0])):nullptr;
+    if(!drive)return 3;
+    if(!driveReady(*drive))return 1;
+    return drive->removable?2:3;
+}
+extern "C" uint32_t win_GetLogicalDrives(void) {
+    uint32_t mask=1u<<4;
+    for(auto const& d:process().drives)if(driveReady(d))mask|=1u<<(d.letter-u'A');
+    return mask;
+}
 extern "C" int32_t win_SetFileAttributesW(const uint16_t* name,uint32_t) {
     std::u16string guest;std::string host;struct stat info;
     if(!resolve(name,guest,host)||stat(host.c_str(),&info)){setLastError(ErrorFileNotFound);return 0;}

@@ -2,6 +2,7 @@
 // LoadLibrary and asks GetProcAddress only for vkGetInstanceProcAddr). Every
 // command resolves to its Windows x64 adapter in vulkan_abi.c, after the
 // driver's own function is stored in the adapter's slot.
+#include "../win32/FolderBrowser.h"
 #include "Radv.h"
 #include "VulkanAbi.h"
 #include "../guest_abi.h"
@@ -333,6 +334,7 @@ struct OverlayDevice {
     PFN_vkDestroySemaphore destroySemaphore=nullptr;PFN_vkCreateBuffer createBuffer=nullptr;PFN_vkDestroyBuffer destroyBuffer=nullptr;
     PFN_vkGetBufferMemoryRequirements requirements=nullptr;PFN_vkAllocateMemory allocate=nullptr;PFN_vkFreeMemory free=nullptr;
     PFN_vkBindBufferMemory bind=nullptr;PFN_vkMapMemory map=nullptr;PFN_vkGetSwapchainImagesKHR swapchainImages=nullptr;
+    PFN_vkAcquireNextImageKHR acquire=nullptr;PFN_vkQueuePresentKHR present=nullptr;   // the browser's own presents
     VkPhysicalDeviceMemoryProperties memory{};
     std::unordered_map<uint32_t,VkCommandPool> pools;   // by queue family
     bool ready=false;
@@ -343,10 +345,15 @@ struct OverlaySwapchain {
     std::vector<VkImage> images;std::vector<OverlayImage> perImage;
     VkBuffer buffer=VK_NULL_HANDLE;VkDeviceMemory memory=VK_NULL_HANDLE;uint8_t* mapped=nullptr;
     uint32_t width=0,height=0,x=0,y=0,scale=1;std::string shown;
+    // The file browser (win32/FolderBrowser.cpp), the whole picture, made when first shown.
+    VkBuffer browserBuffer=VK_NULL_HANDLE;VkDeviceMemory browserMemory=VK_NULL_HANDLE;uint8_t* browserMapped=nullptr;
+    uint64_t browserSerial=~0ull;std::vector<uint32_t> browserPixels;bool browserFailed=false;VkFence acquired=VK_NULL_HANDLE;
 };
 std::unordered_map<VkDevice,OverlayDevice> overlayDevices;
 std::unordered_map<VkQueue,std::pair<VkDevice,uint32_t>> overlayQueues;
 std::unordered_map<uint64_t,OverlaySwapchain> overlaySwapchains;
+// The engine's last present: which swap chain, on which queue, when.
+uint64_t lastSwapchain=0;VkQueue lastQueue=VK_NULL_HANDLE;std::chrono::steady_clock::time_point lastPresent;
 
 void overlayFail(const std::string& why){if(!overlayOff.exchange(true))log("Overlay: desligado ("+why+")");}
 
@@ -417,22 +424,23 @@ uint32_t memoryType(const OverlayDevice& d,uint32_t bits,VkMemoryPropertyFlags w
         if((bits&(1u<<n))&&(d.memory.memoryTypes[n].propertyFlags&wanted)==wanted)return n;
     return ~0u;
 }
-// The buffer with the panel, mapped (overlayLock held).
-bool makeBuffer(OverlayDevice& d,OverlaySwapchain& s) {
+// A mapped buffer of width x height pixels to copy from (overlayLock held).
+bool makeBuffer(OverlayDevice& d,uint32_t width,uint32_t height,VkBuffer& buffer,VkDeviceMemory& memory,uint8_t*& mapped) {
     VkBufferCreateInfo info{};info.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    info.size=VkDeviceSize(s.width)*s.height*4;info.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT;info.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
-    if(d.createBuffer(d.device,&info,nullptr,&s.buffer)<0)return false;
-    VkMemoryRequirements need{};d.requirements(d.device,s.buffer,&need);
+    info.size=VkDeviceSize(width)*height*4;info.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT;info.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+    if(d.createBuffer(d.device,&info,nullptr,&buffer)<0)return false;
+    VkMemoryRequirements need{};d.requirements(d.device,buffer,&need);
     uint32_t type=memoryType(d,need.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     if(type==~0u)return false;
     VkMemoryAllocateInfo allocation{};allocation.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;allocation.allocationSize=need.size;allocation.memoryTypeIndex=type;
-    if(d.allocate(d.device,&allocation,nullptr,&s.memory)<0)return false;
-    if(d.bind(d.device,s.buffer,s.memory,0)<0)return false;
+    if(d.allocate(d.device,&allocation,nullptr,&memory)<0)return false;
+    if(d.bind(d.device,buffer,memory,0)<0)return false;
     void* p=nullptr;
-    if(d.map(d.device,s.memory,0,VK_WHOLE_SIZE,0,&p)<0||!p)return false;
-    s.mapped=static_cast<uint8_t*>(p);
+    if(d.map(d.device,memory,0,VK_WHOLE_SIZE,0,&p)<0||!p)return false;
+    mapped=static_cast<uint8_t*>(p);
     return true;
 }
+bool makeBuffer(OverlayDevice& d,OverlaySwapchain& s){return makeBuffer(d,s.width,s.height,s.buffer,s.memory,s.mapped);}
 // The command buffer, fence and semaphore of one swap chain image (overlayLock held).
 bool makeImage(OverlayDevice& d,uint32_t family,OverlayImage& image) {
     auto& pool=d.pools[family];
@@ -457,9 +465,69 @@ void destroySwapchain(OverlayDevice& d,OverlaySwapchain& s) {
     }
     if(s.buffer)d.destroyBuffer(d.device,s.buffer,nullptr);
     if(s.memory)d.free(d.device,s.memory,nullptr);   // unmapped with it
+    if(s.browserBuffer)d.destroyBuffer(d.device,s.browserBuffer,nullptr);
+    if(s.browserMemory)d.free(d.device,s.browserMemory,nullptr);
+    if(s.acquired)d.destroyFence(d.device,s.acquired,nullptr);
+}
+// The browser's picture in its buffer, drawn again when it changed; false
+// when no browser is open or its buffer cannot be made (overlayLock held).
+bool prepareBrowser(OverlayDevice& d,OverlaySwapchain& s) {
+    if(!azimuth::win32::browserActive()){s.browserSerial=~0ull;return false;}
+    if(!s.browserBuffer&&!s.browserFailed) {
+        s.browserFailed=!makeBuffer(d,s.extent.width,s.extent.height,s.browserBuffer,s.browserMemory,s.browserMapped);
+        if(s.browserFailed)log("Overlay: buffer do navegador de arquivos nao foi criado");
+    }
+    if(!s.browserMapped)return false;
+    if(azimuth::win32::drawActiveBrowser(s.browserPixels,int(s.extent.width),int(s.extent.height),s.browserSerial))
+        for(size_t n=0;n<s.browserPixels.size();++n) {
+            uint32_t v=s.browserPixels[n];
+            packPixel(s.format,uint8_t(v>>16),uint8_t(v>>8),uint8_t(v),s.browserMapped+n*4);
+        }
+    return true;
+}
+// Copies source into swap chain image `index` once `waits` are signalled;
+// the image's own semaphore is signalled when done (overlayLock held).
+bool copyToImage(OverlayDevice& d,OverlaySwapchain& s,uint32_t family,uint32_t index,VkQueue queue,uint32_t waitCount,const VkSemaphore* waits,
+                 VkImageLayout from,VkBuffer source,uint32_t x,uint32_t y,uint32_t width,uint32_t height) {
+    auto& image=s.perImage[index];
+    if(!image.commands&&!makeImage(d,family,image)){overlayFail("comandos do overlay nao foram criados");return false;}
+    if(d.waitForFences(d.device,1,&image.fence,VK_TRUE,1000000000ull)<0){overlayFail("espera do quadro anterior falhou");return false;}
+    d.resetFences(d.device,1,&image.fence);
+    d.reset(image.commands,0);
+    VkCommandBufferBeginInfo begin{};begin.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    d.begin(image.commands,&begin);
+    VkImageMemoryBarrier toCopy{};toCopy.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    toCopy.srcAccessMask=0;toCopy.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+    toCopy.oldLayout=from;toCopy.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toCopy.srcQueueFamilyIndex=toCopy.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;toCopy.image=s.images[index];
+    toCopy.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+    d.barrier(image.commands,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&toCopy);
+    VkBufferImageCopy region{};
+    region.bufferRowLength=width;region.bufferImageHeight=height;
+    region.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
+    region.imageOffset={int32_t(x),int32_t(y),0};region.imageExtent={width,height,1};
+    d.copy(image.commands,source,s.images[index],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&region);
+    VkImageMemoryBarrier toPresent=toCopy;
+    toPresent.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;toPresent.dstAccessMask=0;
+    toPresent.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;toPresent.newLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    d.barrier(image.commands,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,0,0,nullptr,0,nullptr,1,&toPresent);
+    if(d.end(image.commands)<0){overlayFail("gravar os comandos falhou");return false;}
+    std::vector<VkPipelineStageFlags> stages(waitCount,VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkSubmitInfo submit{};submit.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.waitSemaphoreCount=waitCount;submit.pWaitSemaphores=waits;submit.pWaitDstStageMask=stages.data();
+    submit.commandBufferCount=1;submit.pCommandBuffers=&image.commands;
+    submit.signalSemaphoreCount=1;submit.pSignalSemaphores=&image.done;
+    if(int32_t result=d.submit(queue,1,&submit,image.fence);result<0){overlayFail("vkQueueSubmit "+std::to_string(result));return false;}
+    return true;
 }
 }
 
+namespace azimuth::win32 {
+bool overlayCanShowBrowser() {
+    std::lock_guard<std::mutex> guard(overlayLock);
+    return !overlayOff&&!overlaySwapchains.empty();
+}
+}
 extern "C" void hostOverlayDevice(void* physicalDevice,void* device) {
     if(overlayOff)return;
     std::lock_guard<std::mutex> guard(overlayLock);
@@ -473,6 +541,7 @@ extern "C" void hostOverlayDevice(void* physicalDevice,void* device) {
     load(vk,"vkDestroySemaphore",d.destroySemaphore);load(vk,"vkCreateBuffer",d.createBuffer);load(vk,"vkDestroyBuffer",d.destroyBuffer);
     load(vk,"vkGetBufferMemoryRequirements",d.requirements);load(vk,"vkAllocateMemory",d.allocate);load(vk,"vkFreeMemory",d.free);
     load(vk,"vkBindBufferMemory",d.bind);load(vk,"vkMapMemory",d.map);load(vk,"vkGetSwapchainImagesKHR",d.swapchainImages);
+    load(vk,"vkAcquireNextImageKHR",d.acquire);load(vk,"vkQueuePresentKHR",d.present);
     auto properties=reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(overlayInstance&&driver()?driver()(overlayInstance,"vkGetPhysicalDeviceMemoryProperties"):nullptr);
     if(properties)properties(d.physical,&d.memory);
     std::string missing;
@@ -558,6 +627,14 @@ extern "C" int32_t hostOverlayPresent(void* queue,const void* infoPointer,uint64
     if(total>0)std::snprintf(memoryText,sizeof memoryText,"MEM %.2f/%.2f GB",used,total);
     else std::snprintf(memoryText,sizeof memoryText,"MEM -");
     std::string lines[PanelLines]={fpsText,memoryText};
+    lastSwapchain=reinterpret_cast<uint64_t>(info->pSwapchains[0]);lastQueue=static_cast<VkQueue>(queue);lastPresent=now;
+    // The file browser, while one is open, covers the picture instead of the panel.
+    if(prepareBrowser(d,s)) {
+        if(!copyToImage(d,s,q->second.second,index,static_cast<VkQueue>(queue),info->waitSemaphoreCount,info->pWaitSemaphores,
+                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,s.browserBuffer,0,0,s.extent.width,s.extent.height))return 0;
+        *replacement=reinterpret_cast<uint64_t>(s.perImage[index].done);
+        return 1;
+    }
     if(lines[0]+lines[1]!=s.shown) {
         uint8_t colors[PanelLines][3]={{255,255,255},{255,255,255}};
         if(fps<30){colors[0][0]=255;colors[0][1]=80;colors[0][2]=80;}
@@ -567,40 +644,44 @@ extern "C" int32_t hostOverlayPresent(void* queue,const void* infoPointer,uint64
         else if(total>0&&used>total-2){colors[1][0]=255;colors[1][1]=210;colors[1][2]=60;}
         drawPanel(s,lines,colors);s.shown=lines[0]+lines[1];
     }
-    auto& image=s.perImage[index];
-    if(!image.commands&&!makeImage(d,q->second.second,image)){overlayFail("comandos do overlay nao foram criados");return 0;}
-    if(d.waitForFences(d.device,1,&image.fence,VK_TRUE,1000000000ull)<0){overlayFail("espera do quadro anterior falhou");return 0;}
-    d.resetFences(d.device,1,&image.fence);
-    d.reset(image.commands,0);
-    VkCommandBufferBeginInfo begin{};begin.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    d.begin(image.commands,&begin);
-    VkImageMemoryBarrier toCopy{};toCopy.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    toCopy.srcAccessMask=0;toCopy.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
-    toCopy.oldLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;toCopy.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    toCopy.srcQueueFamilyIndex=toCopy.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;toCopy.image=s.images[index];
-    toCopy.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
-    d.barrier(image.commands,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&toCopy);
-    VkBufferImageCopy region{};
-    region.bufferRowLength=s.width;region.bufferImageHeight=s.height;
-    region.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
-    region.imageOffset={int32_t(s.x),int32_t(s.y),0};region.imageExtent={s.width,s.height,1};
-    d.copy(image.commands,s.buffer,s.images[index],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&region);
-    VkImageMemoryBarrier toPresent=toCopy;
-    toPresent.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;toPresent.dstAccessMask=0;
-    toPresent.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;toPresent.newLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    d.barrier(image.commands,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,0,0,nullptr,0,nullptr,1,&toPresent);
-    if(d.end(image.commands)<0){overlayFail("gravar os comandos falhou");return 0;}
-    std::vector<VkPipelineStageFlags> stages(info->waitSemaphoreCount,VK_PIPELINE_STAGE_TRANSFER_BIT);
-    VkSubmitInfo submit{};submit.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submit.waitSemaphoreCount=info->waitSemaphoreCount;submit.pWaitSemaphores=info->pWaitSemaphores;submit.pWaitDstStageMask=stages.data();
-    submit.commandBufferCount=1;submit.pCommandBuffers=&image.commands;
-    submit.signalSemaphoreCount=1;submit.pSignalSemaphores=&image.done;
-    if(int32_t result=d.submit(static_cast<VkQueue>(queue),1,&submit,image.fence);result<0) {
-        overlayFail("vkQueueSubmit "+std::to_string(result));
-        return 0;
-    }
+    if(!copyToImage(d,s,q->second.second,index,static_cast<VkQueue>(queue),info->waitSemaphoreCount,info->pWaitSemaphores,
+                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,s.buffer,s.x,s.y,s.width,s.height))return 0;
     static bool first=true;
     if(first){first=false;log("Overlay: primeiro quadro com o painel (imagem "+std::to_string(index)+")");}
-    *replacement=reinterpret_cast<uint64_t>(image.done);
+    *replacement=reinterpret_cast<uint64_t>(s.perImage[index].done);
     return 1;
+}
+namespace azimuth::win32 {
+// While the engine waits for the dialog it presents nothing: the browser is
+// put on the last swap chain it used, through the driver directly, once it
+// has been 100 ms without a present of its own.
+void overlayPresentBrowser() {
+    std::lock_guard<std::mutex> guard(overlayLock);
+    if(overlayOff||!lastSwapchain||!lastQueue)return;
+    if(std::chrono::steady_clock::now()-lastPresent<std::chrono::milliseconds(100))return;
+    auto chain=overlaySwapchains.find(lastSwapchain);auto q=overlayQueues.find(lastQueue);
+    if(chain==overlaySwapchains.end()||q==overlayQueues.end())return;
+    auto& s=chain->second;
+    auto dev=overlayDevices.find(s.device);
+    if(dev==overlayDevices.end())return;
+    auto& d=dev->second;
+    if(!d.acquire||!d.present||!prepareBrowser(d,s))return;
+    if(!s.acquired) {
+        VkFenceCreateInfo fence{};fence.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        if(d.createFence(d.device,&fence,nullptr,&s.acquired)<0){s.acquired=VK_NULL_HANDLE;return;}
+    }
+    auto handle=reinterpret_cast<VkSwapchainKHR>(lastSwapchain);
+    uint32_t index=0;
+    auto got=d.acquire(d.device,handle,100000000ull,VK_NULL_HANDLE,s.acquired,&index);
+    if(got!=VK_SUCCESS&&got!=VK_SUBOPTIMAL_KHR){static unsigned said=0;if(said++<5)log("Navegador de arquivos: vkAcquireNextImageKHR "+std::to_string(int(got)));return;}
+    d.waitForFences(d.device,1,&s.acquired,VK_TRUE,1000000000ull);d.resetFences(d.device,1,&s.acquired);
+    if(index>=s.images.size())return;
+    if(!copyToImage(d,s,q->second.second,index,lastQueue,0,nullptr,VK_IMAGE_LAYOUT_UNDEFINED,s.browserBuffer,0,0,s.extent.width,s.extent.height))return;
+    VkPresentInfoKHR present{};present.sType=VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    present.waitSemaphoreCount=1;present.pWaitSemaphores=&s.perImage[index].done;
+    present.swapchainCount=1;present.pSwapchains=&handle;present.pImageIndices=&index;
+    auto shown=d.present(lastQueue,&present);
+    static bool first=true;
+    if(first){first=false;log("Navegador de arquivos: apresentado pelo host (imagem "+std::to_string(index)+", "+std::to_string(int(shown))+")");}
+}
 }

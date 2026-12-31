@@ -1,4 +1,5 @@
 #include "Input.h"
+#include "win32/FolderBrowser.h"
 #include "Platform.h"
 #include "win32/Win32.h"
 #include <atomic>
@@ -58,6 +59,25 @@ int open() {
     }
     return handle;
 }
+// While the file browser is on screen the pad drives it, not the launcher:
+// the d-pad and stick move (held, they repeat), Cross opens, Square chooses,
+// Circle goes back, Triangle reads the folder again, Options cancels.
+void browse(const Pad& before,const Pad& now) {
+    using K=win32::FolderBrowser::Key;
+    auto pressed=[&](uint32_t bit){return (now.buttons&bit)&&!(before.buttons&bit);};
+    if(pressed(Cross))win32::browserPress(K::Enter);
+    if(pressed(Circle))win32::browserPress(K::Back);
+    if(pressed(Square))win32::browserPress(K::Choose);
+    if(pressed(Triangle))win32::browserPress(K::Refresh);
+    if(pressed(Options))win32::browserPress(K::Cancel);
+    if(pressed(L1)||pressed(Left))win32::browserPress(K::PageUp);
+    if(pressed(R1)||pressed(Right))win32::browserPress(K::PageDown);
+    static uint32_t held=0;static int64_t since=0,repeated=0;
+    uint32_t direction=(now.buttons&Up)||now.leftY<64?1:(now.buttons&Down)||now.leftY>192?2:0;
+    int64_t t=milliseconds();
+    if(direction!=held){held=direction;since=repeated=t;if(direction)win32::browserPress(direction==1?K::Up:K::Down);}
+    else if(direction&&t-since>400&&t-repeated>=80){repeated=t;win32::browserPress(direction==1?K::Up:K::Down);}
+}
 void poll() {
     if(auto scheduling=platform::shareCpu(true);!scheduling.empty())win32::log("Agendamento do controle: "+scheduling);
     int handle=open();
@@ -85,9 +105,16 @@ void poll() {
         static Pad before;
         static unsigned logged=0;
         if(now.buttons!=before.buttons&&logged<60){++logged;char text[96];std::snprintf(text,sizeof text,"Controle: botoes 0x%x, analogico esquerdo %u,%u",now.buttons,now.leftX,now.leftY);win32::log(text);}
+        static bool keyDown[256];
+        if(win32::browserActive()) {
+            for(uint32_t vk=0;vk<256;++vk)if(keyDown[vk]){keyDown[vk]=false;win32::postKey(vk,0,false);}
+            browse(before,now);
+            before=now;
+            usleep(4000);
+            continue;
+        }
         // A key goes down only while the engine does not read XInput; a key
         // that went down always comes up.
-        static bool keyDown[256];
         bool keys=!xinputActive();
         auto post=[&](uint32_t vk,uint32_t scan,bool is) {
             if(is&&keys&&!keyDown[vk]){keyDown[vk]=true;win32::postKey(vk,scan,true);}

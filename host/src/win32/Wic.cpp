@@ -152,7 +152,21 @@ void toRgba(const uint8_t* s,uint8_t* d,Out o) {
 struct Object {const void* const* vtable;std::atomic<uint32_t> references{1};};
 // `writable`: a stream of its own memory, which grows as it is written
 // (CreateStreamOnHGlobal, title 1.59); otherwise memory the caller keeps.
-struct Stream:Object {const uint8_t* data=nullptr;uint64_t size=0,at=0;bool ready=false,writable=false;std::vector<uint8_t> owned;};
+// `file`: InitializeFromFilename's file, written whole when committed or released.
+struct Stream:Object {const uint8_t* data=nullptr;uint64_t size=0,at=0;bool ready=false,writable=false,dirty=false;std::vector<uint8_t> owned;std::string file;};
+int32_t fileError(int code){return code==ENOENT?int32_t(0x80070002):code==ENOTDIR?int32_t(0x80070003):code==ENOSPC?int32_t(0x80070070):int32_t(0x80070005);}
+int32_t flush(Stream* s) {
+    if(s->file.empty()||!s->dirty)return 0;
+    int fd=::open(s->file.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0666);
+    if(fd<0)return fileError(errno);
+    size_t done=0;
+    while(done<s->size) {
+        ssize_t n=::write(fd,s->owned.data()+done,size_t(s->size-done));
+        if(n<=0){int code=errno;::close(fd);return fileError(code);}
+        done+=size_t(n);
+    }
+    ::close(fd);s->dirty=false;return 0;
+}
 struct Decoder:Object {std::shared_ptr<Picture> picture;};
 // A frame and a converter are both a picture seen in one pixel format.
 struct Source:Object {std::shared_ptr<Picture> picture;Out format=Out::Rgba;};
@@ -164,7 +178,7 @@ bool isSource(void* p){
 void destroyEncoderObject(Object* o);   // below
 void destroy(Object* o) {
     auto v=o->vtable;
-    if(v==guestWicStreamVtable)delete static_cast<Stream*>(o);
+    if(v==guestWicStreamVtable){auto st=static_cast<Stream*>(o);flush(st);delete st;}
     else if(v==guestWicDecoderVtable)delete static_cast<Decoder*>(o);
     else if(v==guestWicFrameVtable||v==guestWicConverterVtable||v==guestWicBitmapVtable)delete static_cast<Source*>(o);
     else if(v==guestWicEncoderVtable||v==guestWicFrameEncodeVtable||v==guestWicOptionsVtable)destroyEncoderObject(o);
@@ -494,7 +508,7 @@ int32_t streamWrite(Stream* s,const void* data,uint64_t size) {
     if(!s->writable)return int32_t(0x80030005);   // STG_E_ACCESSDENIED
     if(s->at+size>s->owned.size())s->owned.resize(size_t(s->at+size));
     if(size)std::memcpy(s->owned.data()+s->at,data,size_t(size));
-    s->at+=size;s->data=s->owned.data();s->size=std::max<uint64_t>(s->size,s->at);
+    s->at+=size;s->data=s->owned.data();s->size=std::max<uint64_t>(s->size,s->at);s->dirty=true;
     return Ok;
 }
 void destroyEncoderObject(Object* o) {
@@ -594,6 +608,33 @@ int32_t wic_InitializeFromMemory(void* self,uint8_t* data,uint32_t size) {
     if(!data)return InvalidArgument;
     if(s->ready)return WrongState;
     s->data=data;s->size=size;s->at=0;s->ready=true;return Ok;
+}
+// IWICStream over a file (the launcher's copies of a game's pictures,
+// data\titles\<title>\art: splash.jpg and tile.png). Read: the whole file;
+// write: created now, its bytes written on Commit or the last Release.
+int32_t wic_InitializeFromFilename(void* self,const uint16_t* name,uint32_t access) {
+    auto s=static_cast<Stream*>(self);
+    if(!name)return InvalidArgument;
+    if(s->ready)return WrongState;
+    auto guest=azimuth::win32::fullPath(azimuth::win32::fromGuest(name));
+    auto host=azimuth::win32::hostPath(guest);
+    auto shown=[&]{return azimuth::win32::utf8(reinterpret_cast<const uint16_t*>(guest.data()),guest.size());};
+    bool write=access&0x40000000;   // GENERIC_WRITE
+    int fd=host.empty()?-1: write? ::open(host.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0666): ::open(host.c_str(),O_RDONLY);
+    if(fd<0) {
+        int code=host.empty()?ENOENT:errno;
+        log("WIC: InitializeFromFilename de "+shown()+(write?" para gravar":"")+": arquivo nao abriu (errno "+std::to_string(code)+")");
+        return write&&code==ENOENT?int32_t(0x80070003):fileError(code);   // the folder is missing
+    }
+    if(write){s->file=host;s->writable=true;}
+    else {
+        uint8_t chunk[65536];
+        for(ssize_t n;(n=::read(fd,chunk,sizeof chunk))>0;)s->owned.insert(s->owned.end(),chunk,chunk+n);
+        s->data=s->owned.data();s->size=s->owned.size();
+    }
+    ::close(fd);
+    s->at=0;s->ready=true;
+    return Ok;
 }
 int32_t wic_StreamRead(void* self,void* data,uint32_t size,uint32_t* done) {
     auto s=static_cast<Stream*>(self);
@@ -736,7 +777,7 @@ int32_t wic_StreamWrite(void* self,const void* data,uint32_t size,uint32_t* done
 int32_t wic_StreamSetSize(void* self,uint64_t size) {
     auto s=static_cast<Stream*>(self);
     if(!s->writable)return int32_t(0x80030005);
-    s->owned.resize(size_t(size));s->data=s->owned.data();s->size=size;
+    s->owned.resize(size_t(size));s->data=s->owned.data();s->size=size;s->dirty=true;
     return Ok;
 }
 int32_t wic_StreamCopyTo(void* self,void* to,uint64_t size,uint64_t* read,uint64_t* written) {
@@ -758,7 +799,7 @@ int32_t wic_StreamCopyTo(void* self,void* to,uint64_t size,uint64_t* read,uint64
     if(written&&result>=0)*written=n;
     return result;
 }
-int32_t wic_StreamCommit(void*,uint32_t){return Ok;}
+int32_t wic_StreamCommit(void* self,uint32_t){return flush(static_cast<Stream*>(self));}
 int32_t wic_StreamRevert(void*){return Ok;}
 int32_t wic_StreamClone(void* self,void** clone) {
     if(!clone)return Pointer;
