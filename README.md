@@ -6,6 +6,8 @@
 
 ## English
 
+**FH3 expansions on this branch** — See the [Hot Wheels and Blizzard Mountain installation guide](docs/FH3_EXPANSIONS.md) for the required build, Windows conversion, PS5 setup and known issues. Use this branch's build for expansion support.
+
 Playmuth runs the [Azimuth](https://almost-there-games.itch.io/azimuth) engine on PS5 as a native homebrew app, with DualSense support for **Forza Horizon 2** and **Forza Horizon 3**.
 
 This is an independent, unofficial project. Bring your own copies of Azimuth and the game. Neither is included in the Playmuth package.
@@ -20,6 +22,31 @@ You'll need a PS5 that can run homebrew, an app manager that can register homebr
 4. **Copy the configured folder to your PS5.** Transfer everything, including the game and the generated settings, to `/data/PC/FH2` on the internal SSD. Use this path for **both games**, including Forza Horizon 3. Check that `azimuth.exe` is directly inside `/data/PC/FH2`. If `azimuth.ini` contains an absolute path to the game, update it to the PS5 location. Azimuth sees `/data/PC/FH2` as `E:\PC\FH2`, so a game folder called `Game` would be at `E:\PC\FH2\Game`.
 5. **Install fonts if you use Azimuth 0.9.7.** Copy `arial.ttf` and `arialbd.ttf` from your Windows installation to `/data/azimuth-ps5/fonts/`. Skip this step on 1.0.2 or 1.0.4.
 6. **Launch the game.** Open Playmuth from the PS5 home screen and use the DualSense to start the game in the Azimuth launcher.
+
+### Optional Forza XB1 Extra Options 0.6.1
+
+Use **Azimuth 1.0.4** and a Playmuth build with Extra Options support. The mod is a separate download. Playmuth checks the DLL against the supported build and starts normally when the mod is absent.
+
+1. Close Playmuth and back up your saves, settings and existing mods.
+2. Download [Forza_XB1_Extra_Options_0.6.1-Azimuth.zip](https://github.com/RokkuDayo/ForzaHorizon2_ExtraOptions/releases/download/Azimuth_v1.0.4/Forza_XB1_Extra_Options_0.6.1-Azimuth.zip) from RokkuDayo's [Azimuth release](https://github.com/RokkuDayo/ForzaHorizon2_ExtraOptions/releases/tag/Azimuth_v1.0.4).
+3. Extract the ZIP on your PC. Copy its contents directly beside the active `azimuth.exe` on PS5. Playmuth checks `/data/PC/FH2/` first, then `/data/azimuth-ps5/`. Use the folder containing your configured engine. Merge the `mods` folder and keep any customized INI settings.
+
+```text
+<Azimuth folder>/
+  azimuth.exe
+  winmm.dll
+  FH2_ExtraOptions.ini
+  FH3_ExtraOptions.ini
+  FM5_ExtraOptions.ini
+  mods/
+    Forza Horizon 2/
+    Forza Horizon 3/
+    Forza Motorsport 5/
+```
+
+4. Launch FH2 and check the HUD menu for FOV sliders, or launch FH3 and check the HUD and Video menus. Look for `FH2_ExtraOptions.log` or `FH3_ExtraOptions.log` beside the DLL. Rename `winmm.dll` to `winmm.dll.disabled` while Playmuth is closed to disable the mod.
+
+PS5 testing confirmed FH2 FOV settings survive a restart, Formula E add-on cars appear in the Autoshow, and FH3's extended menus and vehicle controls work. The loader supports the bundled FH2 Garage Revving and Weather Control DLLs. Their in-game effects and FM5 features still need verification. Playmuth blocks NoPause and Groove Music Radio on PS5.
 
 ### Troubleshooting
 
@@ -37,6 +64,8 @@ Playmuth is licensed under [GPL-3.0-or-later](LICENSE). Third-party licenses are
 
 ## Português (Brasil)
 
+**Expansões do FH3 nesta branch** — Consulte o [guia de instalação de Hot Wheels e Blizzard Mountain (em inglês)](docs/FH3_EXPANSIONS.md) para preparar os arquivos no Windows e configurar o PS5. Use a versão compilada desta branch para jogar as expansões.
+
 O Playmuth roda o motor [Azimuth](https://almost-there-games.itch.io/azimuth) no PS5 como um aplicativo homebrew nativo, com suporte ao DualSense no **Forza Horizon 2** e no **Forza Horizon 3**.
 
 Este é um projeto independente e não oficial. Use suas próprias cópias do Azimuth e do jogo. Eles não vêm no pacote do Playmuth.
@@ -51,6 +80,10 @@ Você precisa de um PS5 com suporte a homebrew, um gerenciador que registre apli
 4. **Copie a pasta configurada para o PS5.** Transfira tudo, incluindo o jogo e as configurações geradas, para `/data/PC/FH2` no SSD interno. Use esse caminho para **os dois jogos**, inclusive o Forza Horizon 3. Confira se o `azimuth.exe` ficou diretamente em `/data/PC/FH2`. Se o `azimuth.ini` tiver um caminho absoluto para o jogo, ajuste-o para o local no PS5. O Azimuth enxerga `/data/PC/FH2` como `E:\PC\FH2`, então uma pasta chamada `Jogo` ficaria em `E:\PC\FH2\Jogo`.
 5. **Instale as fontes se usar o Azimuth 0.9.7.** Copie `arial.ttf` e `arialbd.ttf` da sua instalação do Windows para `/data/azimuth-ps5/fonts/`. Pule essa etapa nas versões 1.0.2 e 1.0.4.
 6. **Inicie o jogo.** Abra o Playmuth no menu do PS5 e use o DualSense para iniciar o jogo no launcher do Azimuth.
+
+### Forza XB1 Extra Options 0.6.1 (opcional)
+
+Use o Azimuth 1.0.4. Feche o Playmuth, faça backup dos saves e das configurações e baixe o [pacote para Azimuth](https://github.com/RokkuDayo/ForzaHorizon2_ExtraOptions/releases/download/Azimuth_v1.0.4/Forza_XB1_Extra_Options_0.6.1-Azimuth.zip). Copie `winmm.dll`, os três arquivos INI e a pasta `mods` para a pasta do `azimuth.exe` em uso (`/data/PC/FH2/` ou `/data/azimuth-ps5/`). Preserve as configurações e os mods existentes. Confira os ajustes de FOV no menu HUD do FH2. NoPause e Groove Music Radio ficam bloqueados no PS5.
 
 ### Solução de problemas
 

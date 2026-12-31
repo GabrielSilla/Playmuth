@@ -6,6 +6,7 @@
 // stop: the engine threads end in their host frames and the host returns
 // from main, as the probe that ran on the console does.
 #include "GuestThreads.h"
+#include "Fh3Expansions.h"
 #include "HostHeap.h"
 #include "Image.h"
 #include "Modules.h"
@@ -186,6 +187,7 @@ struct Run {
     std::string error;
     bool entryReturned=false;
     uint64_t extraOptions=0;
+    bool supportsFh3Expansions=false;
     // host --d3d12: the D3D12 check on the main thread instead of the engine.
     bool d3d12=false;uint32_t checkCode=1;
     std::atomic<bool> mainDone{false};
@@ -279,6 +281,7 @@ void* guestMain(void*) {
             auto outcome=runAsGuest(id,true,MainStackSize,[]()->uint32_t{
                 if(run.extraOptions&&!attachExtraOptions(run.extraOptions))
                     win32::stopGuest("Extra Options: falha ao inicializar winmm.dll");
+                if(run.supportsFh3Expansions)registerFh3Expansions();
                 guestCallEntry(run.image->entryAddress());
                 return 0;
             });
@@ -382,6 +385,7 @@ int main(int argc,char** argv) {
         run.parsed=std::make_unique<PeImage>(std::move(bytes));
         note("Etapa 1: validar SHA-256, layout e load config do motor");
         auto& engineProfile=validateProfile(*run.parsed);
+        run.supportsFh3Expansions=std::strcmp(engineProfile.version,"1.0.4")==0;
         note("Perfil do motor: Azimuth "+std::string(engineProfile.version));
         auto slash=path.find_last_of('/');
         auto engineDir=slash==std::string::npos?".":path.substr(0,slash);
